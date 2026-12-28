@@ -1672,17 +1672,34 @@ fn normalize_platform_path(p: &Path) -> PathBuf {
     PathBuf::from(stripped)
 }
 
+fn normalize_backslash_to_forward_slash(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.contains('\\') {
+        PathBuf::from(raw.replace('\\', "/"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Normalize Windows-style backslash separators into `/` on non-Windows targets
 /// so cross-platform safety checks never treat `\` as a literal filename byte.
 fn normalize_separators_for_safety(path: &Path) -> PathBuf {
     #[cfg(not(windows))]
     {
-        let raw = path.to_string_lossy();
-        if raw.contains('\\') {
-            return PathBuf::from(raw.replace('\\', "/"));
-        }
+        normalize_backslash_to_forward_slash(path)
     }
-    path.to_path_buf()
+    #[cfg(windows)]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn is_windows_drive_or_unc(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let bytes = s.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let has_unc = s.starts_with(r"\\") || s.starts_with("//");
+    has_drive || has_unc
 }
 
 /// Resolve a path relative to `base` (when relative) component-by-component,
@@ -1690,7 +1707,8 @@ fn normalize_separators_for_safety(path: &Path) -> PathBuf {
 pub fn resolve_canonical_lexical(path: &Path, base: &Path) -> (PathBuf, bool) {
     let norm_path = normalize_separators_for_safety(path);
     let norm_base = normalize_separators_for_safety(base);
-    let combined = if norm_path.is_absolute() {
+    let treat_as_external_win_path = cfg!(not(windows)) && is_windows_drive_or_unc(&norm_path);
+    let combined = if norm_path.is_absolute() || treat_as_external_win_path {
         norm_path
     } else {
         norm_base.join(&norm_path)
@@ -1709,11 +1727,15 @@ pub fn resolve_canonical_lexical(path: &Path, base: &Path) -> (PathBuf, bool) {
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    cur = normalize_platform_path(&canon);
-                }
-                if !cur.pop() {
+                if treat_as_external_win_path && cur.components().count() <= 1 {
                     escaped_root = true;
+                } else {
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = normalize_platform_path(&canon);
+                    }
+                    if !cur.pop() {
+                        escaped_root = true;
+                    }
                 }
             }
             Component::Normal(seg) => {
@@ -1937,6 +1959,20 @@ mod tests {
                 assert_eq!(risk, RiskTier::Escalate);
             }
             other => panic!("expected NeedsApproval(Escalate), got {other:?}"),
+        }
+
+        for ext_win in [
+            r"C:\Windows\System32\drivers\etc\hosts",
+            r"D:\custom\outside.txt",
+            r"\\fileserver\share\secret.txt",
+        ] {
+            let norm = normalize_backslash_to_forward_slash(Path::new(ext_win));
+            assert!(is_windows_drive_or_unc(&norm), "expected external win path: {ext_win}");
+            let res = check_workspace_write_path(Path::new(ext_win), &ws);
+            assert!(
+                matches!(res, PathContainment::OutsideWorkspace { .. }),
+                "expected OutsideWorkspace for `{ext_win}`, got {res:?}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&ws);
