@@ -644,14 +644,23 @@ impl AgentRunner {
                 if attempt > 0 {
                     coalesce_system_messages_to_front(
                         &mut attempt_req.messages,
-                        Some("[Tool-Call JSON Recovery: Your previous response produced incomplete/invalid JSON tool-call arguments ('unexpected end of JSON input'). Emit ONE valid, complete, concise flat JSON tool call, or answer directly.]"),
+                        Some("[Tool-Call JSON Recovery: Your previous response produced incomplete/invalid JSON tool-call arguments ('unexpected end of JSON input'). Emit ONE valid, complete, concise flat JSON tool call with short single-line arguments (use write_file for multi-line scripts), or answer directly.]"),
                     );
-                    match attempt_req.options.num_predict {
-                        None | Some(-1) => attempt_req.options.num_predict = Some(4096),
-                        Some(n) if n > 0 && n < 4096 => {
-                            attempt_req.options.num_predict = Some(4096);
+                    if attempt >= 2 {
+                        // On final fallback retry, disable thinking and uncap num_predict so reasoning cannot truncate tool JSON.
+                        attempt_req.think = match config.show.as_ref() {
+                            Some(show) => show.resolve_think(Some(&ThinkValue::Bool(false))),
+                            None => Some(ThinkValue::Bool(false)),
+                        };
+                        attempt_req.options.num_predict = Some(-1);
+                    } else {
+                        match attempt_req.options.num_predict {
+                            None | Some(-1) => attempt_req.options.num_predict = Some(4096),
+                            Some(n) if n > 0 && n < 4096 => {
+                                attempt_req.options.num_predict = Some(4096);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
 
@@ -2054,7 +2063,7 @@ fn coalesce_system_messages_to_front(
 
 fn is_retryable_tool_call_parse_error(err: &OllamaError) -> bool {
     let text = match err {
-        OllamaError::HttpStatus { status, body } if *status >= 500 => body.as_str(),
+        OllamaError::HttpStatus { status, body } if *status >= 400 => body.as_str(),
         OllamaError::Api(msg) => msg.as_str(),
         _ => return false,
     };
