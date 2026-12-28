@@ -1,0 +1,16 @@
+# Rust build artifacts (keep Cargo.lock tracked for --locked CI builds)
+/target/
+**/*.rs.bk
+
+# Local runtime state, SQLite databases, and portable data
+/data/
+/attachments/
+*.db
+*.db-wal
+*.db-shm
+portable.flag
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp

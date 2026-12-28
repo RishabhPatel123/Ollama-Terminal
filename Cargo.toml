@@ -1,0 +1,64 @@
+[package]
+name = "ollama-term-agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Standalone pure-Rust native GUI desktop agent pairing Ollama chat with device awareness and dual-channel terminal execution"
+
+[dependencies]
+# GUI (Pure Native, glow OpenGL backend -> Mesa llvmpipe fallback on Linux; no wgpu, no WebView)
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["image"] }
+
+# Terminal Emulation & Cross-Platform PTY (ConPTY on Windows, openpty on Linux)
+alacritty_terminal = "0.25"
+portable-pty = "0.9"
+
+# Persistence (Bundled SQLite + FTS5; zero system libsqlite3.so dependency)
+rusqlite = { version = "0.34", features = ["bundled", "modern_sqlite"] }
+
+# Networking & Async Runtime (Pure-Rust TLS; zero OpenSSL runtime dependency)
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
+
+# Serialization, Hashing, Images, Files, Clipboard, Regex
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+regex = "1"
+once_cell = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+directories = "6"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+arboard = { version = "3", features = ["wayland-data-control"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+hostname = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

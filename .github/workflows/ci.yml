@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Verify zero WebView and OpenSSL crates in Cargo.lock
+        shell: pwsh
+        run: |
+          $forbidden = @('webkit2gtk', 'wry', 'tao', 'webview2', 'openssl-sys')
+          foreach ($crate in $forbidden) {
+            if (Select-String -Path Cargo.lock -Pattern ('name = "' + $crate + '"') -Quiet) {
+              Write-Error "Forbidden dependency found in Cargo.lock: $crate"
+              exit 1
+            }
+          }
+
+      - name: Build and run tests
+        run: |
+          cargo check --all-targets --locked
+          cargo build --locked
+          cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Headless smoke launch (debug and release)
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP "ota-smoke-win"
+          .\target\debug\ollama-term-agent.exe --smoke-headless --data-dir "$smokeDir"
+          $smokeRelDir = Join-Path $env:RUNNER_TEMP "ota-smoke-win-rel"
+          .\target\release\ollama-term-agent.exe --smoke-headless --data-dir "$smokeRelDir"
+
+      - name: Upload Windows release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-term-agent-windows-x86_64
+          path: target/release/ollama-term-agent.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux (ubuntu-22.04 glibc 2.35 + Mesa/Xvfb)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install X11/Wayland/Mesa build and Xvfb smoke dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            xvfb \
+            mesa-utils \
+            libgl1-mesa-dri
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Verify zero WebView and OpenSSL crates in Cargo.lock
+        run: |
+          for crate in webkit2gtk wry tao webview2 openssl-sys; do
+            if grep -q "name = \"${crate}\"" Cargo.lock; then
+              echo "Forbidden dependency found in Cargo.lock: ${crate}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Build and run tests
+        run: |
+          cargo check --all-targets --locked
+          cargo build --locked
+          cargo test --locked
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          strip target/release/ollama-term-agent
+
+      - name: Headless Xvfb + Mesa llvmpipe smoke launch (debug and release)
+        run: |
+          mkdir -p /tmp/ota-smoke-linux /tmp/ota-smoke-linux-rel
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x800x24" \
+            ./target/debug/ollama-term-agent --smoke-headless --software-gl --data-dir /tmp/ota-smoke-linux
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x800x24" \
+            ./target/release/ollama-term-agent --smoke-headless --software-gl --data-dir /tmp/ota-smoke-linux-rel
+
+      - name: Upload Linux release binary (compatible with Kali Linux)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-term-agent-linux-x86_64
+          path: target/release/ollama-term-agent
+          if-no-files-found: error
