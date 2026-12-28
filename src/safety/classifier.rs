@@ -1672,6 +1672,7 @@ fn normalize_platform_path(p: &Path) -> PathBuf {
     PathBuf::from(stripped)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn normalize_backslash_to_forward_slash(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if raw.contains('\\') {
