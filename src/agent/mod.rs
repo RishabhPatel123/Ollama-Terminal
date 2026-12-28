@@ -538,27 +538,30 @@ impl AgentRunner {
                 .into_iter()
                 .filter(|j| j.status == JobStatus::Running)
                 .count();
-            emit(AgentUiEvent::GoalProgressUpdated(GoalProgress {
-                iteration,
-                max_iterations: max_depth,
-                total_steps,
-                consecutive_failures,
-                active_jobs: active_jobs_count,
-                plan_steps: plan_steps.clone(),
-                decision_hint: pending_decision_hint.clone(),
-            }));
+            let should_emit_goal_progress = iteration > 1
+                || total_steps > 0
+                || !plan_steps.is_empty()
+                || consecutive_failures > 0
+                || active_jobs_count > 0
+                || pending_decision_hint.is_some();
+            if should_emit_goal_progress {
+                emit(AgentUiEvent::GoalProgressUpdated(GoalProgress {
+                    iteration,
+                    max_iterations: max_depth,
+                    total_steps,
+                    consecutive_failures,
+                    active_jobs: active_jobs_count,
+                    plan_steps: plan_steps.clone(),
+                    decision_hint: pending_decision_hint.clone(),
+                }));
+            }
 
             // Scrub all outgoing messages BEFORE capability prep & network egress.
             scrub_outgoing_messages(&mut conversation_messages, &secret_refs);
 
             let mut outgoing_for_req = conversation_messages.clone();
-            if let Some(hint) = pending_decision_hint.take() {
-                outgoing_for_req.push(OllamaChatMessage {
-                    role: "system".to_string(),
-                    content: hint,
-                    ..Default::default()
-                });
-            }
+            let hint_note = pending_decision_hint.take();
+            coalesce_system_messages_to_front(&mut outgoing_for_req, hint_note.as_deref());
 
             let outgoing_tools = if config.tools_enabled {
                 ToolRegistry::tool_definitions()
@@ -1791,6 +1794,55 @@ fn scrub_outgoing_messages(messages: &mut [OllamaChatMessage], dynamic_secrets: 
         }
         scrub_tool_calls_in_place(&mut msg.tool_calls, dynamic_secrets);
     }
+}
+
+/// Ensure at most one `role: "system"` message exists and that it is strictly at index `0`.
+/// Strict Jinja chat templates (such as Qwen3/3.5/3.8) raise HTTP 500
+/// (`System message must be at the beginning.`) if any `system` message appears later.
+fn coalesce_system_messages_to_front(
+    messages: &mut Vec<OllamaChatMessage>,
+    extra_system_note: Option<&str>,
+) {
+    let mut extra_notes: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    let mut kept = Vec::with_capacity(messages.len());
+
+    for msg in messages.drain(..) {
+        if msg.role == "system" && idx > 0 {
+            let trimmed = msg.content.trim();
+            if !trimmed.is_empty() {
+                extra_notes.push(trimmed.to_string());
+            }
+        } else {
+            kept.push(msg);
+        }
+        idx += 1;
+    }
+
+    if let Some(note) = extra_system_note.map(str::trim).filter(|s| !s.is_empty()) {
+        extra_notes.push(note.to_string());
+    }
+
+    if !extra_notes.is_empty() {
+        let joined = extra_notes.join("\n\n");
+        if let Some(first) = kept.first_mut().filter(|m| m.role == "system") {
+            if !first.content.trim().is_empty() {
+                first.content.push_str("\n\n");
+            }
+            first.content.push_str(&joined);
+        } else {
+            kept.insert(
+                0,
+                OllamaChatMessage {
+                    role: "system".to_string(),
+                    content: joined,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    *messages = kept;
 }
 
 fn scrub_tool_calls_in_place(tool_calls: &mut [OllamaToolCall], dynamic_secrets: &[&str]) {

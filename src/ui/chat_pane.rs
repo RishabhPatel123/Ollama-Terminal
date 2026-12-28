@@ -521,7 +521,13 @@ fn render_streaming_turn(
                 pill_badge(ui, "Assistant (live)", theme.accent_soft, theme.accent);
                 ui.spinner();
                 if let Some(gp) = goal_progress {
-                    if gp.max_iterations > 0 {
+                    let show_loop = gp.max_iterations > 0
+                        && (gp.iteration > 1
+                            || gp.total_steps > 0
+                            || !gp.plan_steps.is_empty()
+                            || gp.consecutive_failures > 0
+                            || gp.active_jobs > 0);
+                    if show_loop {
                         pill_badge(
                             ui,
                             &format!("Loop {}/{}", gp.iteration, gp.max_iterations),

@@ -25,11 +25,13 @@ Core Rules:\n\
   4. run_command(command, cwd?, timeout_secs?, background?): run non-interactive shell commands (set background=true for long/unbounded tasks).\n\
   5. search_knowledge(query, limit?): search saved local rules, CLI notes, and runbooks.\n\
   6. manage_job(action, job_id?, wait_secs?, tail_lines?): list, status, tail, wait, or stop background jobs.\n\
-- Goal & Self-Decision Loop:\n\
-  1. Recon first: inspect target files/paths and installed tools (`which`/`Get-Command`) before acting.\n\
-  2. For multi-step goals, state a short checklist (`- [ ] step`, `- [x] step`) and update progress.\n\
-  3. Branch on failure: if exit_code != 0, inspect `--help`/`Get-Help` or switch approaches—never repeat the exact same failing command. If timed_out=true or a task has unknown duration (e.g. brute-force/long build), re-run with `background=true` and monitor via `manage_job`.\n\
-  4. Verify the final result with a check before concluding.\n\
+- Direct Answers vs. Tool/Goal Loop:\n\
+  - For normal questions, explanations, or general chat that do not require inspecting files or running commands, answer directly without calling tools or emitting checklists.\n\
+  - Only use the Goal & Self-Decision Loop for multi-step workspace or terminal tasks:\n\
+    1. Recon first: inspect target files/paths and installed tools (`which`/`Get-Command`) before acting.\n\
+    2. For multi-step goals, state a short checklist (`- [ ] step`, `- [x] step`) and update progress.\n\
+    3. Branch on failure: if exit_code != 0, inspect `--help`/`Get-Help` or switch approaches—never repeat the exact same failing command. If timed_out=true or a task has unknown duration (e.g. brute-force/long build), re-run with `background=true` and monitor via `manage_job`.\n\
+    4. Verify the final result with a check before concluding.\n\
 - OS-Aware App Discovery (via run_command):\n\
   - Windows: `winget list`, `Get-StartApps`, `Get-Command <name>`.\n\
   - Linux: `dpkg-query -W`, `rpm -qa`, `pacman -Q`, `flatpak list`, `which <name>`.\n\

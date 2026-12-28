@@ -1405,18 +1405,63 @@ async fn goal_state_parses_plan_and_injects_ephemeral_decision_hints_on_failures
     }
     assert!(saw_progress);
 
-    // Ephemeral Decision Hint must appear in req #2's outgoing messages, NOT in SQLite!
+    // Ephemeral Decision Hint must be merged into messages[0] (system prompt),
+    // never appended as a trailing system message (which breaks strict Jinja templates),
+    // and never persisted to SQLite.
     let reqs = recorded.lock().unwrap();
     let req2_msgs = reqs[2].json_body()["messages"].as_array().unwrap().clone();
-    assert!(req2_msgs.iter().any(|m| {
-        m["role"] == "system"
-            && m["content"]
-                .as_str()
-                .unwrap_or("")
-                .contains("[Decision Hint:")
-    }));
+    assert_eq!(req2_msgs[0]["role"], "system");
+    assert!(req2_msgs[0]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("[Decision Hint:"));
+    assert!(
+        req2_msgs.iter().skip(1).all(|m| m["role"] != "system"),
+        "all system instructions must stay at index 0: {req2_msgs:?}"
+    );
     let db_msgs = db.list_messages(&thread.id).unwrap();
     assert!(!db_msgs
         .iter()
         .any(|m| m.content.contains("[Decision Hint:")));
+}
+
+#[tokio::test]
+async fn normal_question_does_not_emit_goal_loop_progress() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = Database::open_in_memory(tmp.path().join("att")).expect("db");
+    let (base_url, recorded) = spawn_chat_mock(|_, _| {
+        final_text_chunk("", "Rust is a systems programming language.")
+    })
+    .await;
+
+    let profile = make_profile(&db, &base_url, SafetyMode::Auto);
+    let thread = db.create_thread(&profile.id, "normal-q", None).unwrap();
+    let runner = AgentRunner::new(db.clone(), OllamaClient::from_profile(&profile).unwrap());
+
+    let mut cfg = AgentTurnConfig::new(
+        profile,
+        thread.id.clone(),
+        "qwen3.5:9b",
+        tmp.path(),
+        "What is Rust?",
+    );
+    cfg.show = Some(full_capabilities_show());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    runner
+        .run_turn(cfg, ev_tx, CancellationToken::new())
+        .await
+        .unwrap();
+
+    while let Ok(ev) = ev_rx.try_recv() {
+        assert!(
+            !matches!(ev, AgentUiEvent::GoalProgressUpdated(_)),
+            "normal 1-turn response should not emit GoalProgressUpdated, got {ev:?}"
+        );
+    }
+
+    let reqs = recorded.lock().unwrap();
+    let msgs = reqs[0].json_body()["messages"].as_array().unwrap().clone();
+    assert_eq!(msgs[0]["role"], "system");
+    assert!(msgs.iter().skip(1).all(|m| m["role"] != "system"));
 }
