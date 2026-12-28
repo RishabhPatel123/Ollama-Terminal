@@ -632,6 +632,10 @@ impl AgentRunner {
                     adj.images_stripped_messages, config.model
                 )));
             }
+            if req.options.num_predict.is_none() {
+                // Override small model Modelfile defaults (e.g. 512/1024/2048) so thinking + long replies are not cut short.
+                req.options.num_predict = Some(-1);
+            }
 
             const MAX_TOOL_CALL_JSON_RETRIES: usize = 2;
             let mut attempt = 0usize;
@@ -643,7 +647,7 @@ impl AgentRunner {
                         Some("[Tool-Call JSON Recovery: Your previous response produced incomplete/invalid JSON tool-call arguments ('unexpected end of JSON input'). Emit ONE valid, complete, concise flat JSON tool call, or answer directly.]"),
                     );
                     match attempt_req.options.num_predict {
-                        None => attempt_req.options.num_predict = Some(4096),
+                        None | Some(-1) => attempt_req.options.num_predict = Some(4096),
                         Some(n) if n > 0 && n < 4096 => {
                             attempt_req.options.num_predict = Some(4096);
                         }
@@ -718,7 +722,114 @@ impl AgentRunner {
             };
 
             let assistant_tool_calls = completion.message.tool_calls.clone();
-            let parsed_plan = extract_plan_steps(&completion.message.content);
+            let mut full_content = completion.message.content.clone();
+            let mut full_thinking = completion.message.thinking.clone();
+            let mut last_done_reason = completion.done_reason.clone();
+
+            if assistant_tool_calls.is_empty() && last_done_reason.as_deref() == Some("length") {
+                const MAX_LENGTH_CONTINUATIONS: usize = 3;
+                for cont_idx in 0..MAX_LENGTH_CONTINUATIONS {
+                    if cancel.is_cancelled() {
+                        emit(AgentUiEvent::Cancelled);
+                        return Ok(AgentTurnOutcome {
+                            user_message_id: user_msg_id.clone(),
+                            final_assistant_message_id,
+                            iterations: iteration,
+                            cancelled: true,
+                            circuit_breaker_tripped: None,
+                        });
+                    }
+                    emit(AgentUiEvent::CapabilityNotice(format!(
+                        "Model hit output length limit (done_reason=length); auto-continuing ({}/{})...",
+                        cont_idx + 1,
+                        MAX_LENGTH_CONTINUATIONS
+                    )));
+
+                    let mut cont_messages = req.messages.clone();
+                    cont_messages.push(OllamaChatMessage {
+                        role: "assistant".to_string(),
+                        content: redaction::scrub_with_secrets(&full_content, &secret_refs),
+                        ..Default::default()
+                    });
+                    cont_messages.push(OllamaChatMessage {
+                        role: "user".to_string(),
+                        content: "Continue directly from exact stopping point without repeating earlier text.".to_string(),
+                        ..Default::default()
+                    });
+                    coalesce_system_messages_to_front(&mut cont_messages, None);
+
+                    let mut cont_req = ChatRequest::from_settings(
+                        config.model.clone(),
+                        cont_messages,
+                        Vec::new(),
+                        &config.settings,
+                    );
+                    cont_req.prepare_for_capabilities(config.show.as_ref());
+                    cont_req.options.num_predict = Some(-1);
+
+                    let cont_res = self
+                        .client
+                        .chat_stream(cont_req, cancel.clone(), |chunk| {
+                            if let Some(msg) = &chunk.message {
+                                if let Some(thinking) = &msg.thinking {
+                                    if !thinking.is_empty() {
+                                        let _ = event_tx
+                                            .send(AgentUiEvent::ThinkingDelta(thinking.clone()));
+                                        repaint();
+                                    }
+                                }
+                                if !msg.content.is_empty() {
+                                    let _ = event_tx
+                                        .send(AgentUiEvent::ContentDelta(msg.content.clone()));
+                                    repaint();
+                                }
+                            }
+                        })
+                        .await;
+
+                    match cont_res {
+                        Ok(cont) => {
+                            if let Some(th) = cont.message.thinking.as_deref().filter(|s| !s.is_empty()) {
+                                full_thinking.get_or_insert_with(String::new).push_str(th);
+                            }
+                            if cont.message.content.is_empty() {
+                                last_done_reason = cont.done_reason;
+                                break;
+                            }
+                            full_content.push_str(&cont.message.content);
+                            last_done_reason = cont.done_reason;
+                            if last_done_reason.as_deref() != Some("length") {
+                                break;
+                            }
+                        }
+                        Err(OllamaError::Cancelled) => {
+                            emit(AgentUiEvent::Cancelled);
+                            return Ok(AgentTurnOutcome {
+                                user_message_id: user_msg_id.clone(),
+                                final_assistant_message_id,
+                                iterations: iteration,
+                                cancelled: true,
+                                circuit_breaker_tripped: None,
+                            });
+                        }
+                        Err(err) => {
+                            emit(AgentUiEvent::CapabilityNotice(format!(
+                                "Auto-continuation stopped early: {}",
+                                self.client.scrub(&err.to_string())
+                            )));
+                            break;
+                        }
+                    }
+                }
+
+                if last_done_reason.as_deref() == Some("length") {
+                    emit(AgentUiEvent::CapabilityNotice(
+                        "Response still reached Ollama length limit (done_reason=length). Type 'continue' or check Settings -> num_predict / GPU VRAM.".to_string(),
+                    ));
+                }
+            }
+
+            let parsed_plan = extract_plan_steps(&full_content);
             if !parsed_plan.is_empty() {
                 plan_steps = parsed_plan;
             }
@@ -731,15 +842,15 @@ impl AgentRunner {
                 )
             };
 
-            let token_est = i64::from(estimate_text_tokens(&completion.message.content));
+            let token_est = i64::from(estimate_text_tokens(&full_content));
             let assistant_msg = self
                 .db
                 .append_message_async(
                     NewMessage {
                         thread_id: config.thread_id.clone(),
                         role: MessageRole::Assistant,
-                        content: completion.message.content.clone(),
-                        thinking: completion.message.thinking.clone(),
+                        content: full_content.clone(),
+                        thinking: full_thinking,
                         tool_calls_json,
                         tool_name: None,
                         tool_call_id: None,
@@ -753,7 +864,7 @@ impl AgentRunner {
             // Push assistant message (scrubbed, omitting thinking from prompt history to save ctx).
             let mut outgoing_assistant = OllamaChatMessage {
                 role: "assistant".to_string(),
-                content: redaction::scrub_with_secrets(&completion.message.content, &secret_refs),
+                content: redaction::scrub_with_secrets(&full_content, &secret_refs),
                 thinking: None,
                 images: Vec::new(),
                 tool_calls: assistant_tool_calls.clone(),

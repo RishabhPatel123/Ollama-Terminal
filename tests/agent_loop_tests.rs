@@ -1679,3 +1679,62 @@ async fn auto_retries_llama_server_invalid_tool_json_and_resumes_from_history_wi
     assert_eq!(resumed_msgs[3]["role"], "tool");
     assert_eq!(resumed_msgs.len(), 4);
 }
+
+#[tokio::test]
+async fn defaults_num_predict_unlimited_and_auto_continues_on_done_reason_length() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = Database::open_in_memory(tmp.path().join("att")).expect("db");
+
+    let (base_url, recorded) = spawn_chat_mock(|turn, _| match turn {
+        0 => vec![
+            json!({
+                "model": "qwen3.8-uncensored:9b",
+                "message": { "role": "assistant", "content": "Part 1: Target confirmed.\n" },
+                "done": false
+            })
+            .to_string(),
+            json!({
+                "model": "qwen3.8-uncensored:9b",
+                "message": { "role": "assistant", "content": "" },
+                "done": true,
+                "done_reason": "length"
+            })
+            .to_string(),
+        ],
+        _ => final_text_chunk("", "Part 2: Complete remediation steps finished."),
+    })
+    .await;
+
+    let profile = make_profile(&db, &base_url, SafetyMode::Auto);
+    let thread = db.create_thread(&profile.id, "length-cont", None).unwrap();
+    let runner = AgentRunner::new(db.clone(), OllamaClient::from_profile(&profile).unwrap());
+
+    let mut cfg = AgentTurnConfig::new(
+        profile,
+        thread.id.clone(),
+        "qwen3.8-uncensored:9b",
+        tmp.path(),
+        "Give me complete guide",
+    );
+    cfg.show = Some(full_capabilities_show());
+
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let outcome = runner
+        .run_turn(cfg, ev_tx, CancellationToken::new())
+        .await
+        .expect("turn should auto-continue cleanly");
+    assert!(!outcome.cancelled);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].json_body()["options"]["num_predict"], -1);
+    assert_eq!(reqs[1].json_body()["options"]["num_predict"], -1);
+
+    let msgs = db.list_messages(&thread.id).unwrap();
+    let last_asst = msgs.last().unwrap();
+    assert_eq!(last_asst.role, MessageRole::Assistant);
+    assert_eq!(
+        last_asst.content,
+        "Part 1: Target confirmed.\nPart 2: Complete remediation steps finished."
+    );
+}

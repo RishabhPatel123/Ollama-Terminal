@@ -439,7 +439,7 @@ pub(crate) fn render_settings_drawer(
                             ui.add(
                                 egui::TextEdit::singleline(&mut draft.num_predict_text)
                                     .desired_width(120.0)
-                                    .hint_text("blank=default (-1=inf)"),
+                                    .hint_text("blank=unlimited (-1)"),
                             );
                             ui.end_row();
 

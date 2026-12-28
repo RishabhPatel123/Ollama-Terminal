@@ -220,20 +220,40 @@ pub(crate) fn render(ui: &mut Ui, mut view: ChatPaneView<'_>, actions: &mut Vec<
             }
 
             let cutoff_seq = view.active_thread.compacted_until_seq;
-            for (idx, msg) in view.messages.iter().enumerate() {
-                render_persisted_message(
-                    ui,
-                    theme,
-                    msg,
-                    view.attachments_by_msg.get(&msg.id),
-                    view.thumbnail_textures,
-                    actions,
-                );
-                let next_is_active = view
-                    .messages
-                    .get(idx + 1)
-                    .is_some_and(|n| n.seq > cutoff_seq);
-                if cutoff_seq > 0 && msg.seq <= cutoff_seq && next_is_active {
+            let mut idx = 0usize;
+            while idx < view.messages.len() {
+                let first_is_compacted = cutoff_seq > 0 && view.messages[idx].seq <= cutoff_seq;
+                if is_background_step(&view.messages[idx]) {
+                    let mut end = idx + 1;
+                    while end < view.messages.len()
+                        && is_background_step(&view.messages[end])
+                        && (cutoff_seq > 0 && view.messages[end].seq <= cutoff_seq)
+                            == first_is_compacted
+                    {
+                        end += 1;
+                    }
+                    render_background_step_group(
+                        ui,
+                        theme,
+                        &view.messages[idx..end],
+                        actions,
+                    );
+                    idx = end;
+                } else {
+                    render_persisted_message(
+                        ui,
+                        theme,
+                        &view.messages[idx],
+                        view.attachments_by_msg.get(&view.messages[idx].id),
+                        view.thumbnail_textures,
+                        actions,
+                    );
+                    idx += 1;
+                }
+
+                let prev_seq = view.messages[idx - 1].seq;
+                let next_is_active = view.messages.get(idx).is_some_and(|n| n.seq > cutoff_seq);
+                if cutoff_seq > 0 && prev_seq <= cutoff_seq && next_is_active {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(
@@ -446,11 +466,7 @@ fn render_persisted_message(
 
         MessageRole::Tool => {
             let tool_name = msg.tool_name.as_deref().unwrap_or("tool");
-            let is_err = msg.content.starts_with("Error")
-                || msg.content.starts_with("Rejected")
-                || msg.content.starts_with("Blocked")
-                || msg.content.starts_with("Cancelled")
-                || msg.content.starts_with("Execution paused");
+            let is_err = is_tool_error_output(&msg.content);
 
             egui::Frame::new()
                 .fill(theme.tool_card_bg)
@@ -465,7 +481,8 @@ fn render_persisted_message(
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
-                    let header_text = format!("Tool Output: {tool_name}");
+                    let status = if is_err { "error" } else { "ok" };
+                    let header_text = format!("Output: {tool_name} ({status})");
                     egui::CollapsingHeader::new(
                         RichText::new(header_text).small().strong().color(if is_err {
                             theme.warning
@@ -474,7 +491,7 @@ fn render_persisted_message(
                         }),
                     )
                     .id_salt(format!("tool_out_{}", msg.id))
-                    .default_open(is_err)
+                    .default_open(false)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
@@ -599,7 +616,7 @@ fn render_streaming_turn(
                                 .color(theme.accent),
                             )
                             .id_salt("live_goal_plan")
-                            .default_open(true)
+                            .default_open(false)
                             .show(ui, |ui| {
                                 for step in &gp.plan_steps {
                                     let mark = if step.done { "[x]" } else { "[ ]" };
@@ -634,7 +651,7 @@ fn render_streaming_turn(
                                 .color(theme.accent),
                         )
                         .id_salt("live_thinking_trace")
-                        .default_open(true)
+                        .default_open(false)
                         .show(ui, |ui| {
                             ScrollArea::vertical()
                                 .id_salt("live_thinking_scroll")
@@ -661,55 +678,233 @@ fn render_streaming_turn(
                 render_markdown(ui, theme, &stream.content, "md_live_stream", actions);
             }
 
-            for (idx, card) in stream.tool_cards.iter().enumerate() {
+            if !stream.tool_cards.is_empty() {
                 ui.add_space(4.0);
-                render_tool_call_card(
-                    ui,
-                    theme,
-                    &card.tool_name,
-                    &card.arguments,
-                    &format!("live_tc_{idx}"),
-                    actions,
-                );
-                if let Some((success, output, decision)) = &card.result {
-                    egui::Frame::new()
-                        .fill(theme.tool_card_bg)
-                        .corner_radius(egui::CornerRadius::same(5))
-                        .inner_margin(egui::Margin::same(6))
-                        .show(ui, |ui| {
-                            let badge_label = match decision {
-                                Some(CommandDecision::AutoApproved) => "auto_approved",
-                                Some(CommandDecision::UserApproved) => "user_approved",
-                                Some(CommandDecision::UserEditedApproved) => "edited_approved",
-                                Some(CommandDecision::Rejected) => "rejected",
-                                Some(CommandDecision::BlockedCatastrophic) => "blocked_catastrophic",
-                                None => if *success { "ok" } else { "error" },
-                            };
-                            egui::CollapsingHeader::new(
-                                RichText::new(format!(
-                                    "Output ({}) [{}]",
-                                    card.tool_name, badge_label
-                                ))
+                let running_cnt = stream.tool_cards.iter().filter(|c| c.result.is_none()).count();
+                let err_cnt = stream
+                    .tool_cards
+                    .iter()
+                    .filter(|c| matches!(c.result, Some((false, _, _))))
+                    .count();
+                let status_label = if running_cnt > 0 {
+                    format!("Background Activity ({} tools · running)", stream.tool_cards.len())
+                } else if err_cnt > 0 {
+                    format!(
+                        "Background Activity ({} tools · {} failed)",
+                        stream.tool_cards.len(),
+                        err_cnt
+                    )
+                } else {
+                    format!("Background Activity ({} tools · ok)", stream.tool_cards.len())
+                };
+                egui::Frame::new()
+                    .fill(theme.bg_card_alt)
+                    .stroke(Stroke::new(1.0_f32, theme.border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        egui::CollapsingHeader::new(
+                            RichText::new(status_label)
                                 .small()
-                                .color(if *success {
-                                    theme.success
-                                } else {
+                                .strong()
+                                .color(if err_cnt > 0 {
                                     theme.warning
+                                } else {
+                                    theme.text_muted
                                 }),
-                            )
-                            .id_salt(format!("live_out_{idx}"))
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(output)
-                                        .small()
-                                        .monospace()
-                                        .color(theme.text_primary),
+                        )
+                        .id_salt("live_bg_tools")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for (idx, card) in stream.tool_cards.iter().enumerate() {
+                                ui.add_space(3.0);
+                                render_tool_call_card(
+                                    ui,
+                                    theme,
+                                    &card.tool_name,
+                                    &card.arguments,
+                                    &format!("live_tc_{idx}"),
+                                    actions,
                                 );
-                            });
+                                if let Some((success, output, decision)) = &card.result {
+                                    egui::Frame::new()
+                                        .fill(theme.tool_card_bg)
+                                        .corner_radius(egui::CornerRadius::same(5))
+                                        .inner_margin(egui::Margin::same(6))
+                                        .show(ui, |ui| {
+                                            let badge_label = match decision {
+                                                Some(CommandDecision::AutoApproved) => "auto_approved",
+                                                Some(CommandDecision::UserApproved) => "user_approved",
+                                                Some(CommandDecision::UserEditedApproved) => "edited_approved",
+                                                Some(CommandDecision::Rejected) => "rejected",
+                                                Some(CommandDecision::BlockedCatastrophic) => "blocked_catastrophic",
+                                                None => if *success { "ok" } else { "error" },
+                                            };
+                                            egui::CollapsingHeader::new(
+                                                RichText::new(format!(
+                                                    "Output ({}) [{}]",
+                                                    card.tool_name, badge_label
+                                                ))
+                                                .small()
+                                                .color(if *success {
+                                                    theme.success
+                                                } else {
+                                                    theme.warning
+                                                }),
+                                            )
+                                            .id_salt(format!("live_out_{idx}"))
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(output)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(theme.text_primary),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            });
+                                        });
+                                }
+                            }
                         });
+                    });
+            }
+        });
+}
+
+fn is_tool_error_output(content: &str) -> bool {
+    content.starts_with("Error")
+        || content.starts_with("Rejected")
+        || content.starts_with("Blocked")
+        || content.starts_with("Cancelled")
+        || content.starts_with("Execution paused")
+}
+
+fn is_background_step(msg: &Message) -> bool {
+    msg.role == MessageRole::Tool
+        || (msg.role == MessageRole::Assistant
+            && msg.content.trim().is_empty()
+            && msg.tool_calls_json.is_some())
+}
+
+fn summarize_tool_call(tool_name: &str, arguments: &Value) -> String {
+    let preview_raw = match tool_name {
+        "run_command" => arguments
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        "read_file" | "write_file" | "list_dir" => arguments
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or(".")
+            .to_string(),
+        "search_knowledge" => arguments
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        "manage_job" => {
+            let act = arguments.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let jid = arguments.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+            if jid.is_empty() {
+                act.to_string()
+            } else {
+                format!("{act} {jid}")
+            }
+        }
+        _ => serde_json::to_string(arguments).unwrap_or_default(),
+    };
+    let clean = preview_raw.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let truncated: String = clean.chars().take(56).collect();
+    if clean.chars().count() > 56 {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+fn render_background_step_group(
+    ui: &mut Ui,
+    theme: &AppTheme,
+    msgs: &[Message],
+    actions: &mut Vec<UiAction>,
+) {
+    let mut tool_calls_cnt = 0usize;
+    let mut tool_err_cnt = 0usize;
+    let mut has_thinking = false;
+    for m in msgs {
+        if m.role == MessageRole::Assistant {
+            if m.thinking.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                has_thinking = true;
+            }
+            if let Some(tc_json) = m.tool_calls_json.as_deref() {
+                if let Ok(calls) = serde_json::from_str::<Vec<OllamaToolCall>>(tc_json) {
+                    tool_calls_cnt += calls.len();
                 }
             }
+        } else if m.role == MessageRole::Tool && is_tool_error_output(&m.content) {
+            tool_err_cnt += 1;
+        }
+    }
+
+    let step_label = if tool_calls_cnt == 1 {
+        "1 tool call".to_string()
+    } else {
+        format!("{tool_calls_cnt} tool calls")
+    };
+    let mut summary = format!("Background Activity ({step_label}");
+    if has_thinking {
+        summary.push_str(" + thinking");
+    }
+    if tool_err_cnt > 0 {
+        summary.push_str(&format!(" · {tool_err_cnt} notice/err"));
+    } else if tool_calls_cnt > 0 {
+        summary.push_str(" · ok");
+    }
+    summary.push(')');
+
+    let group_id = msgs.first().map(|m| m.id.as_str()).unwrap_or("group");
+    egui::Frame::new()
+        .fill(theme.bg_card_alt)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if tool_err_cnt > 0 {
+                theme.warning.gamma_multiply(0.45)
+            } else {
+                theme.border
+            },
+        ))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            egui::CollapsingHeader::new(
+                RichText::new(summary)
+                    .small()
+                    .strong()
+                    .color(if tool_err_cnt > 0 {
+                        theme.warning
+                    } else {
+                        theme.text_muted
+                    }),
+            )
+            .id_salt(format!("bg_group_{group_id}"))
+            .default_open(false)
+            .show(ui, |ui| {
+                for m in msgs {
+                    ui.add_space(3.0);
+                    render_persisted_message(ui, theme, m, None, &HashMap::new(), actions);
+                }
+            });
         });
 }
 
@@ -721,20 +916,27 @@ fn render_tool_call_card(
     id_prefix: &str,
     actions: &mut Vec<UiAction>,
 ) {
+    let summary = summarize_tool_call(tool_name, arguments);
+    let header_title = if summary.is_empty() {
+        format!("Tool: {tool_name}")
+    } else {
+        format!("Tool: {tool_name} — {summary}")
+    };
     egui::Frame::new()
         .fill(theme.bg_card_alt)
         .stroke(Stroke::new(1.0_f32, theme.border))
         .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                pill_badge(
-                    ui,
-                    &format!("Tool: {tool_name}"),
-                    theme.accent_soft,
-                    theme.accent,
-                );
-
+            egui::CollapsingHeader::new(
+                RichText::new(header_title)
+                    .small()
+                    .strong()
+                    .color(theme.accent),
+            )
+            .id_salt(id_prefix)
+            .default_open(false)
+            .show(ui, |ui| {
                 if tool_name == TOOL_RUN_COMMAND {
                     if let Some(cmd) = arguments.get("command").and_then(|v| v.as_str()) {
                         if ui
@@ -744,13 +946,11 @@ fn render_tool_call_card(
                         {
                             actions.push(UiAction::RunInInteractiveTerminal(cmd.to_string()));
                         }
+                        ui.add_space(3.0);
                     }
                 }
-            });
-
-            let pretty_args = serde_json::to_string_pretty(arguments)
-                .unwrap_or_else(|_| arguments.to_string());
-            ui.push_id(id_prefix, |ui| {
+                let pretty_args = serde_json::to_string_pretty(arguments)
+                    .unwrap_or_else(|_| arguments.to_string());
                 ui.add(
                     egui::Label::new(
                         RichText::new(pretty_args)
