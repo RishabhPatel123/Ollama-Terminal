@@ -43,7 +43,7 @@ use crate::redaction;
 use crate::safety::{classify_command, RiskTier, SafetyPolicyConfig};
 use crate::storage::models::{
     Attachment, CommandChannel, CommandDecision, CommandLog, CommandLogFilter, KnowledgeEntry,
-    KnowledgeMode, KnowledgeScope, Message, NewAttachment, NewCommandLog, NewKnowledgeEntry,
+    KnowledgeMode, KnowledgeScope, Message, MessageRole, NewAttachment, NewCommandLog, NewKnowledgeEntry,
     NewProfile, Profile, SafetyMode, Thread, UpdateKnowledgeEntry,
 };
 use crate::storage::Database;
@@ -1052,6 +1052,15 @@ impl OllamaTermApp {
                 AgentUiEvent::JobsUpdated(jobs) => {
                     self.bg_jobs = jobs;
                 }
+                AgentUiEvent::StreamRetryReset { notice } => {
+                    if let Some(stream) = &mut self.streaming {
+                        stream.thinking.clear();
+                        stream.content.clear();
+                        stream.tool_cards.clear();
+                        stream.started_at = Instant::now();
+                    }
+                    self.capability_notices.push(notice);
+                }
                 AgentUiEvent::TurnComplete { .. } => {
                     self.streaming = None;
                     self.goal_progress = None;
@@ -1439,9 +1448,24 @@ impl OllamaTermApp {
                 }
 
                 UiAction::RetryLastTurn => {
-                    if let Some(prompt) = self.last_user_prompt.clone() {
+                    let resume_from_history = self.messages.iter().any(|m| {
+                        m.seq > self.active_thread.compacted_until_seq
+                            && matches!(m.role, MessageRole::User | MessageRole::Tool)
+                    });
+                    let prompt = if resume_from_history {
+                        self.messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == MessageRole::User)
+                            .map(|m| m.content.clone())
+                            .or_else(|| self.last_user_prompt.clone())
+                            .unwrap_or_default()
+                    } else {
+                        self.last_user_prompt.clone().unwrap_or_default()
+                    };
+                    if !prompt.is_empty() || resume_from_history {
                         self.turn_error = None;
-                        self.start_agent_turn(prompt);
+                        self.start_agent_turn_with_mode(prompt, resume_from_history);
                     }
                 }
 
@@ -1787,6 +1811,10 @@ impl OllamaTermApp {
     }
 
     fn start_agent_turn(&mut self, user_text: String) {
+        self.start_agent_turn_with_mode(user_text, false);
+    }
+
+    fn start_agent_turn_with_mode(&mut self, user_text: String, resume_from_history: bool) {
         if self.active_cancel.is_some() {
             self.set_toast("An agent turn is already running.");
             return;
@@ -1875,6 +1903,7 @@ impl OllamaTermApp {
         cfg.safety_policy = self.safety_policy.clone();
         cfg.device_slices = self.device_slices;
         cfg.user_images = user_images;
+        cfg.resume_from_history = resume_from_history;
         cfg.tools_enabled = self.tools_enabled;
         cfg.pty_bridge = pty_bridge;
         cfg.repaint_cb = Some(repaint_cb);
@@ -2180,7 +2209,11 @@ impl eframe::App for OllamaTermApp {
                         think_choice: self.settings_draft.think_choice,
                         tools_enabled: &mut self.tools_enabled,
                         enter_to_send: &mut self.enter_to_send,
-                        can_retry: self.last_user_prompt.is_some(),
+                        can_retry: self.last_user_prompt.is_some()
+                            || self
+                                .messages
+                                .iter()
+                                .any(|m| m.seq > self.active_thread.compacted_until_seq),
                         is_agent_running,
                     },
                     &mut actions,

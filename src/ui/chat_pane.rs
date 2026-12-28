@@ -784,7 +784,12 @@ fn render_turn_error_card(
                     if ui.small_button("Dismiss").clicked() {
                         *turn_error = None;
                     }
-                    if can_retry && ui.small_button("Retry").clicked() {
+                    if can_retry
+                        && ui
+                            .small_button("Retry")
+                            .on_hover_text("Continue from the last saved step")
+                            .clicked()
+                    {
                         actions.push(UiAction::RetryLastTurn);
                     }
                 });

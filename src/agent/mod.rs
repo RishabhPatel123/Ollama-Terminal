@@ -121,6 +121,9 @@ pub enum AgentUiEvent {
     BudgetUpdated(ContextBudgetReport),
     GoalProgressUpdated(GoalProgress),
     JobsUpdated(Vec<JobSnapshot>),
+    StreamRetryReset {
+        notice: String,
+    },
     TurnComplete {
         assistant_message_id: Option<String>,
         total_steps: usize,
@@ -143,6 +146,8 @@ pub struct AgentTurnConfig {
     pub user_text: String,
     /// Raw base64 images attached to the new user message (no `data:` URI prefix).
     pub user_images: Vec<String>,
+    /// When true, resumes from existing uncompacted thread history without appending a duplicate user prompt.
+    pub resume_from_history: bool,
     pub tools_enabled: bool,
     pub max_turn_depth: usize,
     pub pty_bridge: Option<PtyBridgeCallback>,
@@ -172,6 +177,7 @@ impl AgentTurnConfig {
             device_slices,
             user_text: user_text.into(),
             user_images: Vec::new(),
+            resume_from_history: false,
             tools_enabled: true,
             max_turn_depth: MAX_AGENT_TURN_DEPTH,
             pty_bridge: None,
@@ -362,13 +368,22 @@ impl AgentRunner {
         let mut compacted_token_est = thread_state
             .as_ref()
             .map_or(0, |t| t.compacted_token_estimate);
+        let can_resume_existing = config.resume_from_history
+            && history.iter().any(|m| {
+                m.seq > compacted_until_seq && matches!(m.role, MessageRole::User | MessageRole::Tool)
+            });
+        let budget_user_text = if can_resume_existing {
+            ""
+        } else {
+            config.user_text.as_str()
+        };
 
         let mut budget_report = composed
             .budget_input_with_compaction(
                 &history,
                 compacted_until_seq,
                 compacted_token_est,
-                &config.user_text,
+                budget_user_text,
                 &config.settings,
                 config.show.as_ref(),
                 tools_enabled,
@@ -413,7 +428,7 @@ impl AgentRunner {
                                 &history,
                                 compacted_until_seq,
                                 compacted_token_est,
-                                &config.user_text,
+                                budget_user_text,
                                 &config.settings,
                                 config.show.as_ref(),
                                 tools_enabled,
@@ -441,26 +456,41 @@ impl AgentRunner {
             )));
         }
 
-        // Persist scrubbed user message to SQLite.
         let scrubbed_user_text = redaction::scrub_with_secrets(&config.user_text, &secret_refs);
-        let user_msg = self
-            .db
-            .append_message_async(
-                NewMessage {
-                    thread_id: config.thread_id.clone(),
-                    role: MessageRole::User,
-                    content: scrubbed_user_text.clone(),
-                    thinking: None,
-                    tool_calls_json: None,
-                    tool_name: None,
-                    tool_call_id: None,
-                    token_estimate: i64::from(estimate_text_tokens(&scrubbed_user_text)),
-                },
-                dynamic_secrets.clone(),
-            )
-            .await?;
+        let resumed_from_existing = config.resume_from_history
+            && history.iter().any(|m| {
+                m.seq > compacted_until_seq && matches!(m.role, MessageRole::User | MessageRole::Tool)
+            });
 
-        // Build outgoing conversation messages: [system (+ compacted memory)] + [uncompacted history] + [current user].
+        // Persist scrubbed user message to SQLite unless resuming an interrupted turn.
+        let user_msg_id = if resumed_from_existing {
+            history
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .or_else(|| history.last())
+                .map(|m| m.id.clone())
+                .unwrap_or_default()
+        } else {
+            self.db
+                .append_message_async(
+                    NewMessage {
+                        thread_id: config.thread_id.clone(),
+                        role: MessageRole::User,
+                        content: scrubbed_user_text.clone(),
+                        thinking: None,
+                        tool_calls_json: None,
+                        tool_name: None,
+                        tool_call_id: None,
+                        token_estimate: i64::from(estimate_text_tokens(&scrubbed_user_text)),
+                    },
+                    dynamic_secrets.clone(),
+                )
+                .await?
+                .id
+        };
+
+        // Build outgoing conversation messages: [system (+ compacted memory)] + [uncompacted history] (+ [current user]).
         let mut system_prompt = composed.system_prompt.clone();
         if let Some(summary) = thread_state
             .as_ref()
@@ -494,16 +524,37 @@ impl AgentRunner {
             conversation_messages.push(stored_message_to_ollama(hist_msg, images));
         }
 
-        let outgoing_user_content = format_user_message_with_knowledge(
-            &scrubbed_user_text,
-            &composed.attached_knowledge_text,
-        );
-        conversation_messages.push(OllamaChatMessage {
-            role: "user".to_string(),
-            content: outgoing_user_content,
-            images: config.user_images.clone(),
-            ..Default::default()
-        });
+        let prior_tool_steps = if resumed_from_existing {
+            ensure_trailing_tool_call_pairs(&mut conversation_messages);
+            if let Some(last_msg) = conversation_messages.last_mut().filter(|m| m.role == "user") {
+                if !composed.attached_knowledge_text.is_empty()
+                    && !last_msg.content.contains("[Attached Knowledge Context]")
+                {
+                    last_msg.content = format_user_message_with_knowledge(
+                        &last_msg.content,
+                        &composed.attached_knowledge_text,
+                    );
+                }
+            }
+            conversation_messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != "user")
+                .filter(|m| m.role == "tool")
+                .count()
+        } else {
+            let outgoing_user_content = format_user_message_with_knowledge(
+                &scrubbed_user_text,
+                &composed.attached_knowledge_text,
+            );
+            conversation_messages.push(OllamaChatMessage {
+                role: "user".to_string(),
+                content: outgoing_user_content,
+                images: config.user_images.clone(),
+                ..Default::default()
+            });
+            0
+        };
 
         let mut safety = SafetyEngine::new(config.safety_policy.clone());
         let exec_ctx = ToolExecutionContext {
@@ -514,7 +565,7 @@ impl AgentRunner {
 
         let max_depth = config.max_turn_depth.max(1);
         let mut final_assistant_message_id = None;
-        let mut total_steps = 0usize;
+        let mut total_steps = prior_tool_steps;
         let mut consecutive_failures = 0usize;
         let mut plan_steps: Vec<GoalStep> = Vec::new();
         let mut pending_decision_hint: Option<String> = None;
@@ -523,7 +574,7 @@ impl AgentRunner {
             if cancel.is_cancelled() {
                 emit(AgentUiEvent::Cancelled);
                 return Ok(AgentTurnOutcome {
-                    user_message_id: user_msg.id,
+                    user_message_id: user_msg_id.clone(),
                     final_assistant_message_id,
                     iterations: iteration - 1,
                     cancelled: true,
@@ -582,42 +633,87 @@ impl AgentRunner {
                 )));
             }
 
-            let stream_res = self
-                .client
-                .chat_stream(req, cancel.clone(), |chunk| {
-                    if let Some(msg) = &chunk.message {
-                        if let Some(thinking) = &msg.thinking {
-                            if !thinking.is_empty() {
+            const MAX_TOOL_CALL_JSON_RETRIES: usize = 2;
+            let mut attempt = 0usize;
+            let completion = loop {
+                let mut attempt_req = req.clone();
+                if attempt > 0 {
+                    coalesce_system_messages_to_front(
+                        &mut attempt_req.messages,
+                        Some("[Tool-Call JSON Recovery: Your previous response produced incomplete/invalid JSON tool-call arguments ('unexpected end of JSON input'). Emit ONE valid, complete, concise flat JSON tool call, or answer directly.]"),
+                    );
+                    match attempt_req.options.num_predict {
+                        None => attempt_req.options.num_predict = Some(4096),
+                        Some(n) if n > 0 && n < 4096 => {
+                            attempt_req.options.num_predict = Some(4096);
+                        }
+                        _ => {}
+                    }
+                }
+
+                let stream_res = self
+                    .client
+                    .chat_stream(attempt_req, cancel.clone(), |chunk| {
+                        if let Some(msg) = &chunk.message {
+                            if let Some(thinking) = &msg.thinking {
+                                if !thinking.is_empty() {
+                                    let _ = event_tx
+                                        .send(AgentUiEvent::ThinkingDelta(thinking.clone()));
+                                    repaint();
+                                }
+                            }
+                            if !msg.content.is_empty() {
                                 let _ = event_tx
-                                    .send(AgentUiEvent::ThinkingDelta(thinking.clone()));
+                                    .send(AgentUiEvent::ContentDelta(msg.content.clone()));
                                 repaint();
                             }
                         }
-                        if !msg.content.is_empty() {
-                            let _ = event_tx
-                                .send(AgentUiEvent::ContentDelta(msg.content.clone()));
-                            repaint();
+                    })
+                    .await;
+
+                match stream_res {
+                    Ok(c) => break c,
+                    Err(OllamaError::Cancelled) => {
+                        emit(AgentUiEvent::Cancelled);
+                        return Ok(AgentTurnOutcome {
+                            user_message_id: user_msg_id.clone(),
+                            final_assistant_message_id,
+                            iterations: iteration,
+                            cancelled: true,
+                            circuit_breaker_tripped: None,
+                        });
+                    }
+                    Err(err)
+                        if attempt < MAX_TOOL_CALL_JSON_RETRIES
+                            && is_retryable_tool_call_parse_error(&err) =>
+                    {
+                        attempt += 1;
+                        emit(AgentUiEvent::StreamRetryReset {
+                            notice: format!(
+                                "Ollama returned invalid/truncated tool-call JSON (retrying attempt {}/{})...",
+                                attempt + 1,
+                                MAX_TOOL_CALL_JSON_RETRIES + 1
+                            ),
+                        });
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                emit(AgentUiEvent::Cancelled);
+                                return Ok(AgentTurnOutcome {
+                                    user_message_id: user_msg_id.clone(),
+                                    final_assistant_message_id,
+                                    iterations: iteration,
+                                    cancelled: true,
+                                    circuit_breaker_tripped: None,
+                                });
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                         }
                     }
-                })
-                .await;
-
-            let completion = match stream_res {
-                Ok(c) => c,
-                Err(OllamaError::Cancelled) => {
-                    emit(AgentUiEvent::Cancelled);
-                    return Ok(AgentTurnOutcome {
-                        user_message_id: user_msg.id,
-                        final_assistant_message_id,
-                        iterations: iteration,
-                        cancelled: true,
-                        circuit_breaker_tripped: None,
-                    });
-                }
-                Err(err) => {
-                    let scrubbed_err = self.client.scrub(&err.to_string());
-                    emit(AgentUiEvent::Error(scrubbed_err.clone()));
-                    return Err(anyhow::anyhow!("{scrubbed_err}"));
+                    Err(err) => {
+                        let scrubbed_err = self.client.scrub(&err.to_string());
+                        emit(AgentUiEvent::Error(scrubbed_err.clone()));
+                        return Err(anyhow::anyhow!("{scrubbed_err}"));
+                    }
                 }
             };
 
@@ -673,7 +769,7 @@ impl AgentRunner {
                     total_steps,
                 });
                 return Ok(AgentTurnOutcome {
-                    user_message_id: user_msg.id,
+                    user_message_id: user_msg_id.clone(),
                     final_assistant_message_id,
                     iterations: iteration,
                     cancelled: false,
@@ -808,7 +904,7 @@ impl AgentRunner {
                             total_steps,
                         });
                         return Ok(AgentTurnOutcome {
-                            user_message_id: user_msg.id,
+                            user_message_id: user_msg_id.clone(),
                             final_assistant_message_id,
                             iterations: iteration,
                             cancelled: false,
@@ -831,7 +927,7 @@ impl AgentRunner {
                             .await?;
                             emit(AgentUiEvent::Cancelled);
                             return Ok(AgentTurnOutcome {
-                                user_message_id: user_msg.id,
+                                user_message_id: user_msg_id.clone(),
                                 final_assistant_message_id,
                                 iterations: iteration,
                                 cancelled: true,
@@ -891,7 +987,7 @@ impl AgentRunner {
                             .await?;
                             emit(AgentUiEvent::Cancelled);
                             return Ok(AgentTurnOutcome {
-                                user_message_id: user_msg.id,
+                                user_message_id: user_msg_id.clone(),
                                 final_assistant_message_id,
                                 iterations: iteration,
                                 cancelled: true,
@@ -932,7 +1028,7 @@ impl AgentRunner {
                             .await?;
                             emit(AgentUiEvent::Cancelled);
                             return Ok(AgentTurnOutcome {
-                                user_message_id: user_msg.id,
+                                user_message_id: user_msg_id.clone(),
                                 final_assistant_message_id,
                                 iterations: iteration,
                                 cancelled: true,
@@ -953,7 +1049,7 @@ impl AgentRunner {
                                     .await?;
                                     emit(AgentUiEvent::Cancelled);
                                     return Ok(AgentTurnOutcome {
-                                        user_message_id: user_msg.id,
+                                        user_message_id: user_msg_id.clone(),
                                         final_assistant_message_id,
                                         iterations: iteration,
                                         cancelled: true,
@@ -1154,7 +1250,7 @@ impl AgentRunner {
                                     .await?;
                                     emit(AgentUiEvent::Cancelled);
                                     return Ok(AgentTurnOutcome {
-                                        user_message_id: user_msg.id,
+                                        user_message_id: user_msg_id.clone(),
                                         final_assistant_message_id,
                                         iterations: iteration,
                                         cancelled: true,
@@ -1274,7 +1370,7 @@ impl AgentRunner {
                                     .await?;
                                     emit(AgentUiEvent::Cancelled);
                                     return Ok(AgentTurnOutcome {
-                                        user_message_id: user_msg.id,
+                                        user_message_id: user_msg_id.clone(),
                                         final_assistant_message_id,
                                         iterations: iteration,
                                         cancelled: true,
@@ -1342,7 +1438,7 @@ impl AgentRunner {
             total_steps,
         });
         Ok(AgentTurnOutcome {
-            user_message_id: user_msg.id,
+            user_message_id: user_msg_id.clone(),
             final_assistant_message_id,
             iterations: max_depth,
             cancelled: false,
@@ -1843,6 +1939,44 @@ fn coalesce_system_messages_to_front(
     }
 
     *messages = kept;
+}
+
+fn is_retryable_tool_call_parse_error(err: &OllamaError) -> bool {
+    let text = match err {
+        OllamaError::HttpStatus { status, body } if *status >= 500 => body.as_str(),
+        OllamaError::Api(msg) => msg.as_str(),
+        _ => return false,
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("invalid tool call arguments")
+        || lower.contains("unexpected end of json input")
+        || lower.contains("error parsing tool call")
+        || lower.contains("failed to parse tool call")
+}
+
+/// When resuming from interrupted history, ensure any trailing `assistant` message
+/// that emitted `tool_calls` has matching `tool` response entries before re-calling Ollama.
+fn ensure_trailing_tool_call_pairs(messages: &mut Vec<OllamaChatMessage>) {
+    let Some(last_asst_idx) = messages.iter().rposition(|m| m.role == "assistant") else {
+        return;
+    };
+    let tool_calls = messages[last_asst_idx].tool_calls.clone();
+    if tool_calls.is_empty() {
+        return;
+    }
+    let existing_tool_count = messages[last_asst_idx + 1..]
+        .iter()
+        .filter(|m| m.role == "tool")
+        .count();
+    for call in tool_calls.into_iter().skip(existing_tool_count) {
+        messages.push(OllamaChatMessage {
+            role: "tool".to_string(),
+            content: "Previous tool execution was interrupted before completion.".to_string(),
+            tool_name: Some(call.function.name),
+            tool_call_id: call.id,
+            ..Default::default()
+        });
+    }
 }
 
 fn scrub_tool_calls_in_place(tool_calls: &mut [OllamaToolCall], dynamic_secrets: &[&str]) {

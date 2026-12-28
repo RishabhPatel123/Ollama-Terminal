@@ -1465,3 +1465,217 @@ async fn normal_question_does_not_emit_goal_loop_progress() {
     assert_eq!(msgs[0]["role"], "system");
     assert!(msgs.iter().skip(1).all(|m| m["role"] != "system"));
 }
+
+#[tokio::test]
+async fn auto_retries_llama_server_invalid_tool_json_and_resumes_from_history_without_duplicating_user(
+) {
+    use tokio::io::AsyncWriteExt;
+
+    async fn spawn_status_chat_mock<F>(handler: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
+    where
+        F: Fn(usize, &RecordedRequest) -> (u16, Vec<String>) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock TcpListener");
+        let addr = listener.local_addr().expect("local_addr");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let call_counter = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_inner = Arc::clone(&recorded_clone);
+                let handler_inner = Arc::clone(&handler);
+                let counter_inner = Arc::clone(&call_counter);
+                tokio::spawn(async move {
+                    let Some(req) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let turn_idx = counter_inner.fetch_add(1, Ordering::SeqCst);
+                    recorded_inner.lock().unwrap().push(req.clone());
+                    let (status, chunks) = handler_inner(turn_idx, &req);
+
+                    if status == 200 {
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        if stream.write_all(headers.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        for line in chunks {
+                            let payload = if line.ends_with('\n') {
+                                line
+                            } else {
+                                format!("{line}\n")
+                            };
+                            let frame = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                            if stream.write_all(frame.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                    } else {
+                        let body = chunks.join("");
+                        let resp = format!(
+                            "HTTP/1.1 {status} Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), recorded)
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = Database::open_in_memory(tmp.path().join("att")).expect("db");
+
+    // 1. Auto-recovery test: turn 0 emits a valid tool call, turn 1 returns llama-server HTTP 500
+    //    ("unexpected end of JSON input") once, then succeeds on automatic retry (turn 2).
+    let (base_url, recorded) = spawn_status_chat_mock(|turn, _| match turn {
+        0 => (
+            200,
+            tool_call_chunk(vec![json!({
+                "id": "t1",
+                "function": { "name": "list_dir", "arguments": { "path": "." } }
+            })]),
+        ),
+        1 => (
+            500,
+            vec![r#"{"error":"llama-server returned invalid tool call arguments for \"run_command\": unexpected end of JSON input"}"#.into()],
+        ),
+        _ => (
+            200,
+            final_text_chunk("", "Recovered automatically after tool-call JSON retry."),
+        ),
+    })
+    .await;
+
+    let profile = make_profile(&db, &base_url, SafetyMode::Auto);
+    let thread = db.create_thread(&profile.id, "retry-recover", None).unwrap();
+    let runner = AgentRunner::new(db.clone(), OllamaClient::from_profile(&profile).unwrap());
+
+    let mut cfg = AgentTurnConfig::new(
+        profile.clone(),
+        thread.id.clone(),
+        "qwen3.8-uncensored:9b",
+        tmp.path(),
+        "List workspace and inspect",
+    );
+    cfg.show = Some(full_capabilities_show());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let outcome = runner
+        .run_turn(cfg, ev_tx, CancellationToken::new())
+        .await
+        .expect("should auto-recover from single tool-call JSON parse 500");
+    assert!(!outcome.cancelled);
+
+    let mut saw_retry_reset = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, AgentUiEvent::StreamRetryReset { .. }) {
+            saw_retry_reset = true;
+        }
+    }
+    assert!(saw_retry_reset);
+
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let retry_req = reqs[2].json_body();
+        assert_eq!(retry_req["options"]["num_predict"], 4096);
+        assert!(retry_req["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[Tool-Call JSON Recovery:"));
+    }
+
+    // 2. Resume-from-history test: turn executes list_dir, then fails with non-retryable 500
+    //    on step 2; clicking Retry (resume_from_history = true) must continue from the saved
+    //    tool result without appending a duplicate User message.
+    let (base_url2, recorded2) = spawn_status_chat_mock(|turn, _| match turn {
+        0 => (
+            200,
+            tool_call_chunk(vec![json!({
+                "id": "r1",
+                "function": { "name": "list_dir", "arguments": { "path": "." } }
+            })]),
+        ),
+        1 => (500, vec![r#"{"error":"temporary upstream error"}"#.into()]),
+        _ => (
+            200,
+            final_text_chunk("", "Resumed cleanly from saved tool output."),
+        ),
+    })
+    .await;
+
+    let profile2 = make_profile(&db, &base_url2, SafetyMode::Auto);
+    let thread2 = db.create_thread(&profile2.id, "resume-turn", None).unwrap();
+    let runner2 = AgentRunner::new(db.clone(), OllamaClient::from_profile(&profile2).unwrap());
+
+    let mut cfg_first = AgentTurnConfig::new(
+        profile2.clone(),
+        thread2.id.clone(),
+        "qwen3.8-uncensored:9b",
+        tmp.path(),
+        "Run step one then fail",
+    );
+    cfg_first.show = Some(full_capabilities_show());
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    assert!(runner2
+        .run_turn(cfg_first, tx1, CancellationToken::new())
+        .await
+        .is_err());
+
+    let user_count_before = db
+        .list_messages(&thread2.id)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == MessageRole::User)
+        .count();
+    assert_eq!(user_count_before, 1);
+
+    let mut cfg_retry = AgentTurnConfig::new(
+        profile2,
+        thread2.id.clone(),
+        "qwen3.8-uncensored:9b",
+        tmp.path(),
+        "Run step one then fail",
+    );
+    cfg_retry.show = Some(full_capabilities_show());
+    cfg_retry.resume_from_history = true;
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    runner2
+        .run_turn(cfg_retry, tx2, CancellationToken::new())
+        .await
+        .expect("resume_from_history turn should succeed");
+
+    let msgs_after = db.list_messages(&thread2.id).unwrap();
+    assert_eq!(
+        msgs_after
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .count(),
+        1,
+        "retry must not duplicate User prompt"
+    );
+    assert_eq!(
+        msgs_after.last().unwrap().content,
+        "Resumed cleanly from saved tool output."
+    );
+
+    let reqs2 = recorded2.lock().unwrap();
+    assert_eq!(reqs2.len(), 3);
+    let resumed_msgs = reqs2[2].json_body()["messages"].as_array().unwrap().clone();
+    assert_eq!(resumed_msgs[0]["role"], "system");
+    assert_eq!(resumed_msgs[1]["role"], "user");
+    assert_eq!(resumed_msgs[2]["role"], "assistant");
+    assert_eq!(resumed_msgs[3]["role"], "tool");
+    assert_eq!(resumed_msgs.len(), 4);
+}
