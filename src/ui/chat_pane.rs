@@ -151,9 +151,9 @@ pub(crate) fn render(ui: &mut Ui, mut view: ChatPaneView<'_>, actions: &mut Vec<
         || view.blocked_notice.is_some()
         || view.turn_error.is_some()
     {
-        330.0
+        365.0
     } else {
-        165.0
+        215.0
     };
     let history_height = (ui.available_height() - composer_reserve).max(140.0);
 
@@ -1386,14 +1386,47 @@ fn render_composer(ui: &mut Ui, view: &mut ChatPaneView<'_>, actions: &mut Vec<U
         });
     }
 
-    // Multiline text box + Send / Stop buttons
+    // Scrollable multiline text box + Send / Stop buttons
     ui.horizontal(|ui| {
         let box_w = (ui.available_width() - 96.0).max(120.0);
-        let edit = ui.add_sized(
-            [box_w, 68.0],
-            egui::TextEdit::multiline(view.composer_text)
-                .hint_text("Type a message, paste terminal context, or type @slug..."),
-        );
+        let inner_w = (box_w - 16.0).max(80.0);
+        let frame_id = ui.make_persistent_id("composer_input_frame");
+        let was_focused = ui.memory(|m| m.has_focus(frame_id));
+        let edit = egui::Frame::new()
+            .fill(theme.bg_input)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if was_focused {
+                    theme.accent
+                } else {
+                    theme.border
+                },
+            ))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(6, 5))
+            .show(ui, |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ScrollArea::vertical()
+                    .id_salt("composer_input_scroll")
+                    .min_scrolled_height(72.0)
+                    .max_height(135.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(view.composer_text)
+                                .id(frame_id)
+                                .frame(false)
+                                .desired_rows(4)
+                                .desired_width(inner_w)
+                                .hint_text(
+                                    "Type a message, paste terminal context, or type @slug...",
+                                ),
+                        )
+                    })
+                    .inner
+            })
+            .inner;
 
         let ctrl_enter = edit.has_focus()
             && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter));
@@ -1416,7 +1449,7 @@ fn render_composer(ui: &mut Ui, view: &mut ChatPaneView<'_>, actions: &mut Vec<U
             if view.is_agent_running {
                 if ui
                     .add_sized(
-                        [84.0, 68.0],
+                        [84.0, 72.0],
                         egui::Button::new(RichText::new("Stop\n(Esc)").strong().color(theme.danger)),
                     )
                     .clicked()
@@ -1425,7 +1458,7 @@ fn render_composer(ui: &mut Ui, view: &mut ChatPaneView<'_>, actions: &mut Vec<U
                 }
             } else {
                 let send_btn = ui.add_sized(
-                    [84.0, 68.0],
+                    [84.0, 72.0],
                     egui::Button::new(RichText::new("Send").strong()),
                 );
                 if (send_btn.clicked() || ctrl_enter || plain_enter) && can_send {
