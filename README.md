@@ -77,7 +77,7 @@ The standalone executable is output at `target\release\ollama-term-agent.exe`.
    ```bash
    sudo apt update
    sudo apt install -y build-essential pkg-config \
-     libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
+     libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 \
      libwayland-dev libx11-dev libxcb1-dev libxcursor-dev \
      libxi-dev libxrandr-dev libgl1-mesa-dri
    ```
@@ -113,7 +113,7 @@ The standalone executable is output at `target\release\ollama-term-agent.exe`.
 
 | Flag | Description |
 |---|---|
-| `--software-gl` | Forces `LIBGL_ALWAYS_SOFTWARE=1` (Mesa software rendering for VMs/older GPUs) |
+| `--software-gl` | Forces `LIBGL_ALWAYS_SOFTWARE=1` & `GALLIUM_DRIVER=llvmpipe` (Mesa software rendering) |
 | `--data-dir <PATH>` | Stores `agent.db` and `attachments/` in `<PATH>` instead of default OS data dir |
 | `--smoke-headless` | Renders 3 frames and exits cleanly (`0`) for CI/headless verification |
 
