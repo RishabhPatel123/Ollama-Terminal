@@ -3,8 +3,12 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -99,11 +103,54 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Upload Windows release binary
+      - name: Package Windows portable zip and setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $appVersion = $Matches[1]
+          } else {
+            $appVersion = "0.1.0"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = Join-Path $env:RUNNER_TEMP "ota-win-zip"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\ollama-term-agent.exe (Join-Path $stage "ollama-term-agent.exe") -Force
+          Copy-Item README.md (Join-Path $stage "README.md") -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\ollama-term-agent-windows-x86_64.zip" -Force
+
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $candidates = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "C:\ProgramData\chocolatey\bin\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "C:\ProgramData\chocolatey\bin\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after Inno Setup installation"
+          }
+          & $iscc "/DAppVersion=$appVersion" "/DSourceExe=$((Resolve-Path 'target\release\ollama-term-agent.exe').Path)" "/DReadmePath=$((Resolve-Path 'README.md').Path)" "/DOutputDir=$((Resolve-Path 'dist').Path)" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+
+      - name: Upload Windows release packages artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ollama-term-agent-windows-x86_64
-          path: target/release/ollama-term-agent.exe
+          name: ollama-term-agent-windows-packages
+          path: dist/*
           if-no-files-found: error
 
   linux:
@@ -176,9 +223,121 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x800x24" \
             ./target/release/ollama-term-agent --smoke-headless --software-gl --data-dir /tmp/ota-smoke-linux-rel
 
-      - name: Upload Linux release binary (compatible with Kali Linux)
+      - name: Package Linux .deb (Kali/Debian/Ubuntu) and portable .tar.gz
+        run: |
+          VERSION=$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          mkdir -p dist
+
+          # 1. Portable tar.gz
+          TAR_STAGE="/tmp/ota-linux-tar"
+          rm -rf "$TAR_STAGE"
+          mkdir -p "$TAR_STAGE"
+          cp target/release/ollama-term-agent "$TAR_STAGE/ollama-term-agent"
+          chmod 0755 "$TAR_STAGE/ollama-term-agent"
+          cp README.md "$TAR_STAGE/README.md"
+          tar -czf dist/ollama-term-agent-linux-x86_64.tar.gz -C "$TAR_STAGE" .
+
+          # 2. Debian/Kali .deb package
+          DEB_ROOT="/tmp/ota-deb-pkg"
+          rm -rf "$DEB_ROOT"
+          mkdir -p "$DEB_ROOT/DEBIAN" \
+                   "$DEB_ROOT/usr/bin" \
+                   "$DEB_ROOT/usr/share/applications" \
+                   "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps" \
+                   "$DEB_ROOT/usr/share/doc/ollama-term-agent"
+
+          install -m 0755 target/release/ollama-term-agent "$DEB_ROOT/usr/bin/ollama-term-agent"
+          install -m 0644 packaging/linux/ollama-term-agent.desktop "$DEB_ROOT/usr/share/applications/ollama-term-agent.desktop"
+          install -m 0644 packaging/linux/ollama-term-agent.svg "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/ollama-term-agent.svg"
+          install -m 0644 README.md "$DEB_ROOT/usr/share/doc/ollama-term-agent/README.md"
+
+          INSTALLED_KB=$(du -ks "$DEB_ROOT" | awk '{print $1}')
+          printf '%s\n' \
+            "Package: ollama-term-agent" \
+            "Version: ${VERSION}" \
+            "Section: utils" \
+            "Priority: optional" \
+            "Architecture: amd64" \
+            "Installed-Size: ${INSTALLED_KB}" \
+            "Maintainer: RishabhPatel123 <https://github.com/RishabhPatel123/Ollama-Terminal>" \
+            "Homepage: https://github.com/RishabhPatel123/Ollama-Terminal" \
+            "Depends: libc6 (>= 2.35), libxkbcommon-x11-0, libgl1, libgl1-mesa-dri" \
+            "Description: Standalone pure-Rust GUI AI terminal agent for Ollama" \
+            " Connects to a remote Ollama server (e.g. Google Colab + Cloudflare tunnel)" \
+            " and pairs an AI chat workspace with device awareness, dual-channel PTY" \
+            " and non-interactive command execution, safety modes, and SQLite memory." \
+            > "$DEB_ROOT/DEBIAN/control"
+
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" dist/ollama-term-agent-linux-amd64.deb
+          dpkg-deb --info dist/ollama-term-agent-linux-amd64.deb
+          dpkg-deb --contents dist/ollama-term-agent-linux-amd64.deb
+
+      - name: Upload Linux release packages artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ollama-term-agent-linux-x86_64
-          path: target/release/ollama-term-agent
+          name: ollama-term-agent-linux-packages
+          path: dist/*
           if-no-files-found: error
+
+  release:
+    name: Publish Public GitHub Release
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    if: |
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
+      || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Windows and Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish public release via GitHub CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            TITLE="Ollama Terminal Agent $TAG"
+            HEADLINE="Release **$TAG** built from commit \`${GITHUB_SHA:0:7}\`."
+          else
+            TAG="latest"
+            TITLE="Ollama Terminal Agent (Latest Build)"
+            HEADLINE="Automated build from \`${GITHUB_REF_NAME}\` commit \`${GITHUB_SHA:0:7}\`."
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -fa "$TAG" -m "$TITLE"
+            git push origin "refs/tags/$TAG" --force
+          fi
+
+          printf '%s\n' \
+            "$HEADLINE" \
+            "" \
+            "### Public Downloads (No Sign-In Required)" \
+            '- **Linux (Kali / Ubuntu / Debian):** `ollama-term-agent-linux-amd64.deb` (`sudo apt install ./ollama-term-agent-linux-amd64.deb`)' \
+            '- **Linux (Portable Binary):** `ollama-term-agent-linux-x86_64.tar.gz`' \
+            '- **Windows (Installer):** `ollama-term-agent-windows-x86_64-setup.exe`' \
+            '- **Windows (Portable):** `ollama-term-agent-windows-x86_64.zip`' \
+            "" \
+            "Verify integrity with \`SHA256SUMS.txt\`." \
+            > release-notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" release-assets/* --target "$GITHUB_SHA" --title "$TITLE" --notes-file release-notes.md --latest
+          fi

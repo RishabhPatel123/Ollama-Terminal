@@ -33,14 +33,17 @@ Built with `eframe`/`egui` (`glow` OpenGL), `alacritty_terminal`, `portable-pty`
 
 ## Startup Guide — Windows 10 / 11
 
-### Option A: Run the Prebuilt Standalone `.exe`
-1. Download `ollama-term-agent-windows-x86_64` from **GitHub Actions → Artifacts** (or use `target\release\ollama-term-agent.exe`).
-2. Double-click `ollama-term-agent.exe` (or run from PowerShell):
-   ```powershell
-   .\ollama-term-agent.exe
-   ```
-   * **Administrator tasks:** Windows does not allow elevating an existing non-admin terminal tab in-place. If you want AI commands or the ConPTY pane to hold an Administrator token, right-click `ollama-term-agent.exe` → **Run as administrator**.
-   * **Portable mode:** Create an empty `portable.flag` file beside `ollama-term-agent.exe` to store `agent.db` and `attachments\` in `.\data\` next to the `.exe`.
+### Option A: Public Download from GitHub Releases (No Login Required)
+Download directly from **[GitHub Releases](https://github.com/RishabhPatel123/Ollama-Terminal/releases/latest)**:
+* **Windows Installer (`.exe`):** [`ollama-term-agent-windows-x86_64-setup.exe`](https://github.com/RishabhPatel123/Ollama-Terminal/releases/latest/download/ollama-term-agent-windows-x86_64-setup.exe) (adds Start Menu shortcut and uninstaller)
+* **Portable ZIP (no install):** [`ollama-term-agent-windows-x86_64.zip`](https://github.com/RishabhPatel123/Ollama-Terminal/releases/latest/download/ollama-term-agent-windows-x86_64.zip)
+
+Run from PowerShell or double-click `ollama-term-agent.exe`:
+```powershell
+.\ollama-term-agent.exe
+```
+* **Administrator tasks:** Windows does not allow elevating an existing non-admin terminal tab in-place. If you want AI commands or the ConPTY pane to hold an Administrator token, right-click `ollama-term-agent.exe` → **Run as administrator**.
+* **Portable mode:** Create an empty `portable.flag` file beside `ollama-term-agent.exe` to store `agent.db` and `attachments\` in `.\data\` next to the `.exe`.
 
 ### Option B: Build from Source on Windows
 **Prerequisites:**
@@ -57,20 +60,28 @@ The standalone executable is output at `target\release\ollama-term-agent.exe`.
 
 ## Startup Guide — Linux & Kali Linux
 
-### Option A: Download Prebuilt Binary from GitHub Actions (Recommended)
-1. Push this repository to GitHub (branch `main` or `master`), or trigger the **CI** workflow manually under the **Actions** tab.
-2. Open the completed workflow run → **Artifacts** → download **`ollama-term-agent-linux-x86_64`** (built on `ubuntu-22.04` `glibc 2.35`, compatible with Kali Linux and modern distros).
-3. Extract and run on Linux / Kali:
-   ```bash
-   unzip ollama-term-agent-linux-x86_64.zip
-   chmod +x ollama-term-agent
-   ./ollama-term-agent
-   ```
-   * **VM / Headless / OpenGL fallback:** If running inside VirtualBox, VMware, QEMU, or Xvfb without hardware 3D acceleration, pass `--software-gl`:
-     ```bash
-     ./ollama-term-agent --software-gl
-     ```
-   * **`sudo` commands:** Because `run_command` executes non-interactively without a TTY, click **Run in Interactive Terminal** on the approval card when a command requires a `sudo` password, enter your password in the right-side PTY terminal, then click **Tail 30** / **Tail 80** to send the output back to chat.
+### Option A: Public Package / Binary from GitHub Releases (Recommended, No Login Required)
+
+#### 1. Debian / Kali / Ubuntu (`.deb` package — auto-installs OpenGL & X11 runtime deps + launcher icon)
+```bash
+curl -fLO https://github.com/RishabhPatel123/Ollama-Terminal/releases/latest/download/ollama-term-agent-linux-amd64.deb
+sudo apt update
+sudo apt install -y ./ollama-term-agent-linux-amd64.deb
+ollama-term-agent
+```
+
+#### 2. Portable Tarball (any Linux distro, no `sudo` needed)
+```bash
+curl -fLO https://github.com/RishabhPatel123/Ollama-Terminal/releases/latest/download/ollama-term-agent-linux-x86_64.tar.gz
+tar -xzf ollama-term-agent-linux-x86_64.tar.gz
+chmod +x ollama-term-agent
+./ollama-term-agent
+```
+* **VM / Headless / OpenGL fallback:** If running inside VirtualBox, VMware, QEMU, or Xvfb without hardware 3D acceleration, pass `--software-gl`:
+  ```bash
+  ollama-term-agent --software-gl
+  ```
+* **`sudo` commands:** Because `run_command` executes non-interactively without a TTY, click **Run in Interactive Terminal** on the approval card when a command requires a `sudo` password, enter your password in the right-side PTY terminal, then click **Tail 30** / **Tail 80** to send the output back to chat.
 
 ### Option B: Build from Source on Kali Linux / Debian / Ubuntu
 1. Install the C toolchain and X11/Wayland/OpenGL development headers (no WebKitGTK or GTK WebView packages needed):

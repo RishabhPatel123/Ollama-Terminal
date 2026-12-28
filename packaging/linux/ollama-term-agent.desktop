@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ollama Terminal Agent
+Comment=Standalone AI terminal and workspace agent powered by remote Ollama
+Exec=/usr/bin/ollama-term-agent
+Icon=ollama-term-agent
+Terminal=false
+Categories=Development;System;Utility;
+StartupWMClass=Ollama Terminal Agent

@@ -1,5 +1,6 @@
 # Rust build artifacts (keep Cargo.lock tracked for --locked CI builds)
 /target/
+/dist/
 **/*.rs.bk
 
 # Local runtime state, SQLite databases, and portable data
