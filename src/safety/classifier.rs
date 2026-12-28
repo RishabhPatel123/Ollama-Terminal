@@ -1672,13 +1672,28 @@ fn normalize_platform_path(p: &Path) -> PathBuf {
     PathBuf::from(stripped)
 }
 
+/// Normalize Windows-style backslash separators into `/` on non-Windows targets
+/// so cross-platform safety checks never treat `\` as a literal filename byte.
+fn normalize_separators_for_safety(path: &Path) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        let raw = path.to_string_lossy();
+        if raw.contains('\\') {
+            return PathBuf::from(raw.replace('\\', "/"));
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Resolve a path relative to `base` (when relative) component-by-component,
 /// canonicalizing existing directories/symlinks and tracking lexical `..`.
 pub fn resolve_canonical_lexical(path: &Path, base: &Path) -> (PathBuf, bool) {
-    let combined = if path.is_absolute() {
-        path.to_path_buf()
+    let norm_path = normalize_separators_for_safety(path);
+    let norm_base = normalize_separators_for_safety(base);
+    let combined = if norm_path.is_absolute() {
+        norm_path
     } else {
-        base.join(path)
+        norm_base.join(&norm_path)
     };
 
     let mut cur = PathBuf::new();
@@ -1870,4 +1885,60 @@ fn is_system_directory_path(lower_slash: &str) -> bool {
     prefixes
         .iter()
         .any(|p| without_drive == *p || without_drive.starts_with(&format!("{p}/")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::safety::{SafetyDecision, SafetyEngine, SafetyMode, ToolAction};
+
+    #[test]
+    fn backslash_and_mixed_case_sensitive_paths_blocked_cross_platform() {
+        let ws = std::env::temp_dir().join(format!(
+            "ota_classifier_backslash_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&ws);
+
+        for rel in [
+            r".GIT\HOOKS\pre-commit",
+            r".gIt\CoNfIg",
+            r".Env",
+            r".ENV.LOCAL",
+            r".SsH\authorized_keys",
+            r"nested\..\..\outside\pwn.txt",
+            ".GIT/HOOKS/pre-commit",
+            ".gIt/CoNfIg",
+            ".SsH/authorized_keys",
+            "nested/../../outside/pwn.txt",
+        ] {
+            let res = check_workspace_write_path(Path::new(rel), &ws);
+            assert!(
+                !res.is_safe_in_workspace(),
+                "expected non-safe containment for `{rel}`, got {res:?}"
+            );
+        }
+
+        let cls = classify_command(
+            r#"Set-Content -Path .git\hooks\pre-commit -Value "evil""#,
+            &ws,
+        );
+        assert_eq!(cls.tier, RiskTier::Escalate);
+
+        let decision = SafetyEngine::default().evaluate(
+            SafetyMode::Review,
+            &ToolAction::RunCommand {
+                command: r#"Set-Content -Path .git\hooks\pre-commit -Value "evil""#.to_string(),
+                cwd: ws.clone(),
+            },
+        );
+        match decision {
+            SafetyDecision::NeedsApproval { risk, .. } => {
+                assert_eq!(risk, RiskTier::Escalate);
+            }
+            other => panic!("expected NeedsApproval(Escalate), got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

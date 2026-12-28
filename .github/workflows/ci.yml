@@ -53,13 +53,51 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Headless smoke launch (debug and release)
+      - name: Headless smoke launch with Mesa llvmpipe (debug and release)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GALLIUM_DRIVER: llvmpipe
         run: |
-          $smokeDir = Join-Path $env:RUNNER_TEMP "ota-smoke-win"
-          .\target\debug\ollama-term-agent.exe --smoke-headless --data-dir "$smokeDir"
-          $smokeRelDir = Join-Path $env:RUNNER_TEMP "ota-smoke-win-rel"
-          .\target\release\ollama-term-agent.exe --smoke-headless --data-dir "$smokeRelDir"
+          $ErrorActionPreference = 'Stop'
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            "User-Agent"  = "ollama-term-agent-ci"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -match '^mesa3d-.*-release-msvc\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Failed to locate mesa3d-*-release-msvc.7z in pal1000/mesa-dist-win latest release"
+          }
+
+          $mesaArchive = Join-Path $env:RUNNER_TEMP $asset.name
+          $mesaDir = Join-Path $env:RUNNER_TEMP "mesa-dist"
+          New-Item -ItemType Directory -Force -Path $mesaDir | Out-Null
+          curl.exe -fsSL -o $mesaArchive $asset.browser_download_url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = "C:\Program Files\7-Zip\7z.exe" }
+          & $sevenZip x $mesaArchive "-o$mesaDir" "x64\*" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $mesaX64 = Join-Path $mesaDir "x64"
+          if (-not (Test-Path (Join-Path $mesaX64 "opengl32.dll"))) {
+            throw "Expected x64\opengl32.dll inside $mesaArchive"
+          }
+
+          foreach ($pair in @(
+            @{ Exe = ".\target\debug\ollama-term-agent.exe"; BinDir = "ota-smoke-bin-dbg"; DataDir = "ota-smoke-win" },
+            @{ Exe = ".\target\release\ollama-term-agent.exe"; BinDir = "ota-smoke-bin-rel"; DataDir = "ota-smoke-win-rel" }
+          )) {
+            $binDir = Join-Path $env:RUNNER_TEMP $pair.BinDir
+            $dataDir = Join-Path $env:RUNNER_TEMP $pair.DataDir
+            New-Item -ItemType Directory -Force -Path $binDir, $dataDir | Out-Null
+            Copy-Item (Join-Path $mesaX64 "*.dll") -Destination $binDir -Force
+            Copy-Item $pair.Exe -Destination (Join-Path $binDir "ollama-term-agent.exe") -Force
+            & (Join-Path $binDir "ollama-term-agent.exe") --smoke-headless --software-gl --data-dir "$dataDir"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Upload Windows release binary
         uses: actions/upload-artifact@v4

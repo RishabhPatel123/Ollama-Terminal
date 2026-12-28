@@ -66,9 +66,14 @@ fn main() -> anyhow::Result<()> {
 
     let cli = parse_args(std::env::args())?;
 
-    if cli.software_gl && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
-        std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
-        info!("--software-gl requested; set LIBGL_ALWAYS_SOFTWARE=1");
+    if cli.software_gl {
+        if std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
+            std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+        }
+        if std::env::var_os("GALLIUM_DRIVER").is_none() {
+            std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
+        }
+        info!("--software-gl requested; enabled software OpenGL environment hints");
     }
 
     let paths = AppPaths::resolve(cli.data_dir.as_deref())?;
