@@ -18,8 +18,9 @@ use crate::storage::Database;
 
 use command_tool::{execute_run_command, resolve_command_cwd, RunCommandArgs};
 use fs_tools::{
-    execute_list_dir, execute_read_file, execute_write_file, preview_write_diff, resolve_tool_path,
-    ListDirArgs, ReadFileArgs, WriteDiffPreview, WriteFileArgs, WriteMode,
+    execute_edit_file, execute_list_dir, execute_read_file, execute_search_files,
+    execute_write_file, preview_edit_diff, preview_write_diff, resolve_tool_path, EditFileArgs,
+    ListDirArgs, ReadFileArgs, SearchFilesArgs, WriteDiffPreview, WriteFileArgs, WriteMode,
 };
 use job_tool::{execute_manage_job, ManageJobArgs};
 use knowledge_tool::{execute_search_knowledge, SearchKnowledgeArgs};
@@ -27,17 +28,19 @@ use knowledge_tool::{execute_search_knowledge, SearchKnowledgeArgs};
 pub const TOOL_RUN_COMMAND: &str = "run_command";
 pub const TOOL_READ_FILE: &str = "read_file";
 pub const TOOL_WRITE_FILE: &str = "write_file";
+pub const TOOL_EDIT_FILE: &str = "edit_file";
 pub const TOOL_LIST_DIR: &str = "list_dir";
+pub const TOOL_SEARCH_FILES: &str = "search_files";
 pub const TOOL_SEARCH_KNOWLEDGE: &str = "search_knowledge";
 pub const TOOL_MANAGE_JOB: &str = "manage_job";
 
-/// Registry providing the exact 5 flat JSON tool schemas tuned for 9B Q4_K_M reliability (SPEC §6.1).
+/// Registry providing flat JSON tool schemas tuned for 9B+ tool-calling reliability.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ToolRegistry;
 
 impl ToolRegistry {
-    /// Return the 5 flat tool definitions (`run_command`, `read_file`, `write_file`,
-    /// `list_dir`, `search_knowledge`).
+    /// Return the 8 flat tool definitions (`run_command`, `read_file`, `write_file`,
+    /// `edit_file`, `list_dir`, `search_files`, `search_knowledge`, `manage_job`).
     pub fn tool_definitions() -> Vec<OllamaToolDefinition> {
         vec![
             OllamaToolDefinition::function(
@@ -90,7 +93,7 @@ impl ToolRegistry {
             ),
             OllamaToolDefinition::function(
                 TOOL_WRITE_FILE,
-                "Write or append UTF-8 text to a local file, creating parent directories if needed.",
+                "Write or append UTF-8 text to a local file, creating parent directories if needed. Prefer edit_file for modifying existing files.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -109,6 +112,32 @@ impl ToolRegistry {
                         }
                     },
                     "required": ["path", "content"]
+                }),
+            ),
+            OllamaToolDefinition::function(
+                TOOL_EDIT_FILE,
+                "Surgically replace exact text inside an existing UTF-8 file without rewriting the whole file.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Target file path."
+                        },
+                        "old_text": {
+                            "type": "string",
+                            "description": "Exact existing text to replace (must match uniquely unless replace_all=true)."
+                        },
+                        "new_text": {
+                            "type": "string",
+                            "description": "Replacement UTF-8 text (empty string deletes old_text)."
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": "Optional flag to replace every occurrence (default false)."
+                        }
+                    },
+                    "required": ["path", "old_text", "new_text"]
                 }),
             ),
             OllamaToolDefinition::function(
@@ -131,6 +160,32 @@ impl ToolRegistry {
                         }
                     },
                     "required": ["path"]
+                }),
+            ),
+            OllamaToolDefinition::function(
+                TOOL_SEARCH_FILES,
+                "Search UTF-8 workspace files recursively for a text or regex pattern, returning path:line matches.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Literal text (case-insensitive) or regex pattern to find."
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "Optional root directory or file path (default '.')."
+                        },
+                        "regex": {
+                            "type": "boolean",
+                            "description": "Optional flag to interpret query as a regular expression (default false)."
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "description": "Optional max matching lines to return (default 50, max 200)."
+                        }
+                    },
+                    "required": ["query"]
                 }),
             ),
             OllamaToolDefinition::function(
@@ -194,7 +249,9 @@ pub enum ParsedToolCall {
     RunCommand(RunCommandArgs),
     ReadFile(ReadFileArgs),
     WriteFile(WriteFileArgs),
+    EditFile(EditFileArgs),
     ListDir(ListDirArgs),
+    SearchFiles(SearchFilesArgs),
     SearchKnowledge(SearchKnowledgeArgs),
     ManageJob(ManageJobArgs),
 }
@@ -205,7 +262,9 @@ impl ParsedToolCall {
             Self::RunCommand(_) => TOOL_RUN_COMMAND,
             Self::ReadFile(_) => TOOL_READ_FILE,
             Self::WriteFile(_) => TOOL_WRITE_FILE,
+            Self::EditFile(_) => TOOL_EDIT_FILE,
             Self::ListDir(_) => TOOL_LIST_DIR,
+            Self::SearchFiles(_) => TOOL_SEARCH_FILES,
             Self::SearchKnowledge(_) => TOOL_SEARCH_KNOWLEDGE,
             Self::ManageJob(_) => TOOL_MANAGE_JOB,
         }
@@ -227,9 +286,18 @@ impl ParsedToolCall {
                     .unwrap_or_else(|_| PathBuf::from(&args.path)),
                 cwd: default_cwd.to_path_buf(),
             },
+            Self::EditFile(args) => ToolAction::WriteFile {
+                path: resolve_tool_path(&args.path, default_cwd)
+                    .unwrap_or_else(|_| PathBuf::from(&args.path)),
+                cwd: default_cwd.to_path_buf(),
+            },
             Self::ListDir(args) => ToolAction::ListDir {
                 path: resolve_tool_path(&args.path, default_cwd)
                     .unwrap_or_else(|_| PathBuf::from(&args.path)),
+            },
+            Self::SearchFiles(args) => ToolAction::ListDir {
+                path: resolve_tool_path(args.path.as_deref().unwrap_or("."), default_cwd)
+                    .unwrap_or_else(|_| default_cwd.to_path_buf()),
             },
             Self::SearchKnowledge(args) => ToolAction::SearchKnowledge {
                 query: args.query.clone(),
@@ -242,10 +310,11 @@ impl ParsedToolCall {
         }
     }
 
-    /// Produce a concise diff preview when `self` is a `write_file` call.
+    /// Produce a concise diff preview when `self` is a `write_file` or `edit_file` call.
     pub fn write_diff_preview(&self, default_cwd: &Path) -> Option<WriteDiffPreview> {
         match self {
             Self::WriteFile(args) => preview_write_diff(args, default_cwd).ok(),
+            Self::EditFile(args) => preview_edit_diff(args, default_cwd).ok(),
             _ => None,
         }
     }
@@ -344,6 +413,17 @@ impl ToolDispatcher {
                     .map_err(|e| format!("invalid arguments for 'write_file': {e}"))?;
                 Ok(ParsedToolCall::WriteFile(parsed))
             }
+            TOOL_EDIT_FILE => {
+                let parsed: EditFileArgs = serde_json::from_value(args)
+                    .map_err(|e| format!("invalid arguments for 'edit_file': {e}"))?;
+                if parsed.path.trim().is_empty() {
+                    return Err("invalid arguments for 'edit_file': 'path' cannot be empty".into());
+                }
+                if parsed.old_text.is_empty() {
+                    return Err("invalid arguments for 'edit_file': 'old_text' cannot be empty".into());
+                }
+                Ok(ParsedToolCall::EditFile(parsed))
+            }
             TOOL_LIST_DIR => {
                 let parsed: ListDirArgs = serde_json::from_value(args)
                     .map_err(|e| format!("invalid arguments for 'list_dir': {e}"))?;
@@ -351,6 +431,14 @@ impl ToolDispatcher {
                     return Err("invalid arguments for 'list_dir': 'path' cannot be empty".into());
                 }
                 Ok(ParsedToolCall::ListDir(parsed))
+            }
+            TOOL_SEARCH_FILES => {
+                let parsed: SearchFilesArgs = serde_json::from_value(args)
+                    .map_err(|e| format!("invalid arguments for 'search_files': {e}"))?;
+                if parsed.query.trim().is_empty() {
+                    return Err("invalid arguments for 'search_files': 'query' cannot be empty".into());
+                }
+                Ok(ParsedToolCall::SearchFiles(parsed))
             }
             TOOL_SEARCH_KNOWLEDGE => {
                 let parsed: SearchKnowledgeArgs = serde_json::from_value(args)
@@ -368,7 +456,7 @@ impl ToolDispatcher {
                 Ok(ParsedToolCall::ManageJob(parsed))
             }
             other => Err(format!(
-                "unknown tool '{other}'. Available tools: run_command, read_file, write_file, list_dir, search_knowledge, manage_job"
+                "unknown tool '{other}'. Available tools: run_command, read_file, write_file, edit_file, list_dir, search_files, search_knowledge, manage_job"
             )),
         }
     }
@@ -511,6 +599,41 @@ impl ToolDispatcher {
                 }
             }
 
+            ParsedToolCall::EditFile(args) => {
+                let args_clone = args.clone();
+                let cwd_clone = ctx.cwd.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    execute_edit_file(&args_clone, &cwd_clone)
+                })
+                .await;
+                match res {
+                    Ok(Ok(text)) => ToolExecutionResult {
+                        tool_name: TOOL_EDIT_FILE,
+                        success: true,
+                        cancelled: false,
+                        output: scrub(&text),
+                        command_output: None,
+                        resolved_cwd: ctx.cwd.clone(),
+                    },
+                    Ok(Err(err)) => ToolExecutionResult {
+                        tool_name: TOOL_EDIT_FILE,
+                        success: false,
+                        cancelled: false,
+                        output: scrub(&format!("Error editing file: {err:#}")),
+                        command_output: None,
+                        resolved_cwd: ctx.cwd.clone(),
+                    },
+                    Err(join_err) => ToolExecutionResult {
+                        tool_name: TOOL_EDIT_FILE,
+                        success: false,
+                        cancelled: false,
+                        output: scrub(&format!("Error editing file: {join_err}")),
+                        command_output: None,
+                        resolved_cwd: ctx.cwd.clone(),
+                    },
+                }
+            }
+
             ParsedToolCall::ListDir(args) => {
                 let args_clone = args.clone();
                 let cwd_clone = ctx.cwd.clone();
@@ -540,6 +663,41 @@ impl ToolDispatcher {
                         success: false,
                         cancelled: false,
                         output: scrub(&format!("Error listing directory: {join_err}")),
+                        command_output: None,
+                        resolved_cwd: ctx.cwd.clone(),
+                    },
+                }
+            }
+
+            ParsedToolCall::SearchFiles(args) => {
+                let args_clone = args.clone();
+                let cwd_clone = ctx.cwd.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    execute_search_files(&args_clone, &cwd_clone)
+                })
+                .await;
+                match res {
+                    Ok(Ok(text)) => ToolExecutionResult {
+                        tool_name: TOOL_SEARCH_FILES,
+                        success: true,
+                        cancelled: false,
+                        output: scrub(&text),
+                        command_output: None,
+                        resolved_cwd: ctx.cwd.clone(),
+                    },
+                    Ok(Err(err)) => ToolExecutionResult {
+                        tool_name: TOOL_SEARCH_FILES,
+                        success: false,
+                        cancelled: false,
+                        output: scrub(&format!("Error searching files: {err:#}")),
+                        command_output: None,
+                        resolved_cwd: ctx.cwd.clone(),
+                    },
+                    Err(join_err) => ToolExecutionResult {
+                        tool_name: TOOL_SEARCH_FILES,
+                        success: false,
+                        cancelled: false,
+                        output: scrub(&format!("Error searching files: {join_err}")),
                         command_output: None,
                         resolved_cwd: ctx.cwd.clone(),
                     },
@@ -619,9 +777,9 @@ mod tests {
     use crate::ollama::types::OllamaToolCallFunction;
 
     #[test]
-    fn registry_exposes_exact_six_flat_tools() {
+    fn registry_exposes_exact_eight_flat_tools() {
         let defs = ToolRegistry::tool_definitions();
-        assert_eq!(defs.len(), 6);
+        assert_eq!(defs.len(), 8);
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names,
@@ -629,7 +787,9 @@ mod tests {
                 "run_command",
                 "read_file",
                 "write_file",
+                "edit_file",
                 "list_dir",
+                "search_files",
                 "search_knowledge",
                 "manage_job"
             ]

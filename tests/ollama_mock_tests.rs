@@ -833,3 +833,82 @@ async fn test_chat_stream_truncated_eof_without_done_returns_err() {
         "expected Transport error mentioning done=true on empty stream, got: {empty_err:?}"
     );
 }
+
+#[tokio::test]
+async fn test_tunnel_retries_on_502_and_503_before_stream_starts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tag_attempts = Arc::new(AtomicUsize::new(0));
+    let chat_attempts = Arc::new(AtomicUsize::new(0));
+    let tag_attempts_srv = Arc::clone(&tag_attempts);
+    let chat_attempts_srv = Arc::clone(&chat_attempts);
+
+    let (base_url, _) = spawn_mock_server(move |req| {
+        if req.path == "/api/tags" {
+            let n = tag_attempts_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                MockReply::Raw {
+                    status: 502,
+                    content_type: "text/plain",
+                    body: "Bad Gateway".into(),
+                }
+            } else {
+                MockReply::Json {
+                    status: 200,
+                    body: json!({ "models": [{ "name": "qwen3.8:9b" }] }),
+                }
+            }
+        } else if req.path == "/api/chat" {
+            let n = chat_attempts_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                MockReply::Raw {
+                    status: 503,
+                    content_type: "text/plain",
+                    body: "Service Unavailable".into(),
+                }
+            } else {
+                MockReply::StreamChunks {
+                    chunks: vec![(
+                        Duration::ZERO,
+                        json!({
+                            "model": "qwen3.8:9b",
+                            "message": { "role": "assistant", "content": "tunnel ok" },
+                            "done": true,
+                            "done_reason": "stop"
+                        })
+                        .to_string()
+                            + "\n",
+                    )],
+                }
+            }
+        } else {
+            MockReply::Json {
+                status: 404,
+                body: json!({ "error": "not found" }),
+            }
+        }
+    })
+    .await;
+
+    let client = OllamaClient::new(&base_url, None, BTreeMap::new()).unwrap();
+    let tags = client.tags().await.expect("tags should recover from 502");
+    assert_eq!(tags.models.len(), 1);
+    assert_eq!(tag_attempts.load(Ordering::SeqCst), 2);
+
+    let req = ChatRequest::from_settings(
+        "qwen3.8:9b",
+        vec![OllamaChatMessage {
+            role: "user".into(),
+            content: "ping".into(),
+            ..Default::default()
+        }],
+        vec![],
+        &OllamaClientSettings::default(),
+    );
+    let comp = client
+        .chat_stream(req, CancellationToken::new(), |_| {})
+        .await
+        .expect("chat_stream should recover from pre-stream 503");
+    assert_eq!(comp.message.content, "tunnel ok");
+    assert_eq!(chat_attempts.load(Ordering::SeqCst), 2);
+}

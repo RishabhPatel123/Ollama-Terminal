@@ -800,12 +800,12 @@ fn summarize_tool_call(tool_name: &str, arguments: &Value) -> String {
             .unwrap_or("")
             .trim()
             .to_string(),
-        "read_file" | "write_file" | "list_dir" => arguments
+        "read_file" | "write_file" | "edit_file" | "list_dir" => arguments
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or(".")
             .to_string(),
-        "search_knowledge" => arguments
+        "search_knowledge" | "search_files" => arguments
             .get("query")
             .and_then(|v| v.as_str())
             .unwrap_or("")

@@ -1675,7 +1675,7 @@ impl AgentRunner {
                 )
                 .await
             }
-            (ParsedToolCall::WriteFile(_), _) => {
+            (ParsedToolCall::WriteFile(_), _) | (ParsedToolCall::EditFile(_), _) => {
                 let (exit_code, stdout, stderr) = if res.success {
                     (Some(0), res.output.as_str(), "")
                 } else {
@@ -1735,6 +1735,14 @@ impl AgentRunner {
                 let mode = args.mode.as_deref().unwrap_or("overwrite");
                 (
                     format!("write_file ({mode}): {}", target.display()),
+                    config.cwd.to_string_lossy().into_owned(),
+                )
+            }
+            ParsedToolCall::EditFile(args) => {
+                let target = resolve_tool_path(&args.path, &config.cwd)
+                    .unwrap_or_else(|_| PathBuf::from(&args.path));
+                (
+                    format!("edit_file: {}", target.display()),
                     config.cwd.to_string_lossy().into_owned(),
                 )
             }

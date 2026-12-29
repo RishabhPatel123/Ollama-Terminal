@@ -127,6 +127,21 @@ impl ShowResponse {
         })
     }
 
+    fn prefers_level_think_without_schema(&self) -> bool {
+        let is_level_family = |s: &str| {
+            let lower = s.trim().to_ascii_lowercase();
+            lower.contains("gptoss") || lower.contains("gpt-oss")
+        };
+        if let Some(d) = &self.details {
+            if d.family.as_deref().is_some_and(is_level_family)
+                || d.families.iter().any(|f| is_level_family(f))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Resolve a requested `think` setting against `/api/show` capabilities and `thinking.values`
     /// to avoid HTTP 400 errors on bool-only, level-only, or non-thinking models.
     pub fn resolve_think(&self, requested: Option<&ThinkValue>) -> Option<ThinkValue> {
@@ -134,12 +149,22 @@ impl ShowResponse {
         if !self.supports_thinking() {
             return None;
         }
-        let Some(cap) = &self.thinking else {
-            return Some(req.clone());
+        let Some(cap) = self.thinking.as_ref().filter(|c| !c.values.is_empty()) else {
+            // Most Ollama thinking models without explicit `thinking.values` (e.g. Qwen3/3.5,
+            // DeepSeek) expect boolean `think: true/false` rather than GPT-OSS string levels.
+            if self.prefers_level_think_without_schema() {
+                return Some(req.clone());
+            }
+            return match req {
+                ThinkValue::Bool(b) => Some(ThinkValue::Bool(*b)),
+                ThinkValue::Level(s) => {
+                    let disable = s.eq_ignore_ascii_case("none")
+                        || s.eq_ignore_ascii_case("off")
+                        || s.eq_ignore_ascii_case("false");
+                    Some(ThinkValue::Bool(!disable))
+                }
+            };
         };
-        if cap.values.is_empty() {
-            return Some(req.clone());
-        }
 
         let allows_bool_val = |b: bool| cap.values.iter().any(|v| v.as_bool() == Some(b));
         let allows_any_bool = cap.values.iter().any(|v| v.is_boolean());
@@ -541,5 +566,40 @@ mod tests {
         assert_eq!(msg.tool_calls[0].function.arguments["path"], "README.md");
         assert_eq!(msg.tool_calls[1].function.arguments["path"], ".");
         assert_eq!(msg.tool_calls[1].function.arguments["max_entries"], 20);
+    }
+
+    #[test]
+    fn resolves_level_think_to_bool_for_qwen35_without_thinking_values() {
+        let qwen_show = ShowResponse {
+            capabilities: vec!["completion".into(), "tools".into(), "thinking".into()],
+            details: Some(ModelDetails {
+                family: Some("qwen35".into()),
+                ..Default::default()
+            }),
+            thinking: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            qwen_show.resolve_think(Some(&ThinkValue::Level("medium".into()))),
+            Some(ThinkValue::Bool(true))
+        );
+        assert_eq!(
+            qwen_show.resolve_think(Some(&ThinkValue::Level("none".into()))),
+            Some(ThinkValue::Bool(false))
+        );
+
+        let gptoss_show = ShowResponse {
+            capabilities: vec!["completion".into(), "thinking".into()],
+            details: Some(ModelDetails {
+                family: Some("gptoss".into()),
+                ..Default::default()
+            }),
+            thinking: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            gptoss_show.resolve_think(Some(&ThinkValue::Level("medium".into()))),
+            Some(ThinkValue::Level("medium".into()))
+        );
     }
 }

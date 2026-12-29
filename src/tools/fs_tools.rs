@@ -78,6 +78,33 @@ pub struct ListDirArgs {
     pub include_hidden: Option<bool>,
 }
 
+/// Arguments for the surgical `edit_file` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditFileArgs {
+    pub path: String,
+    pub old_text: String,
+    pub new_text: String,
+    #[serde(default)]
+    pub replace_all: Option<bool>,
+}
+
+/// Arguments for the recursive workspace `search_files` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilesArgs {
+    pub query: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub regex: Option<bool>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+const DEFAULT_SEARCH_MAX_RESULTS: usize = 50;
+const MAX_SEARCH_RESULTS: usize = 200;
+const MAX_SEARCH_FILES_SCANNED: usize = 2_000;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Concise diff preview generated for `Review` / `Auto` escalation UI cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteDiffPreview {
@@ -284,11 +311,8 @@ pub fn preview_write_diff(args: &WriteFileArgs, cwd: &Path) -> anyhow::Result<Wr
     })
 }
 
-/// Execute `write_file` atomically via temp file in the target's parent directory + `sync_all()` + rename.
-pub fn execute_write_file(args: &WriteFileArgs, cwd: &Path) -> anyhow::Result<String> {
-    let target_path = resolve_tool_path(&args.path, cwd)?;
-    let mode = WriteMode::parse(args.mode.as_deref())?;
-
+/// Write bytes atomically via temp file in `target_path`'s parent directory + `sync_all()` + rename.
+fn write_atomic_bytes(target_path: &Path, bytes: &[u8]) -> anyhow::Result<usize> {
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -313,31 +337,11 @@ pub fn execute_write_file(args: &WriteFileArgs, cwd: &Path) -> anyhow::Result<St
             .open(&tmp_path)
             .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
 
-        let mut bytes_written = 0usize;
-        if mode == WriteMode::Append && target_path.exists() {
-            let mut existing = std::fs::File::open(&target_path).with_context(|| {
-                format!(
-                    "failed to open existing file '{}' for atomic append",
-                    target_path.display()
-                )
-            })?;
-            let mut buf = [0u8; 16 * 1024];
-            loop {
-                let n = existing.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                tmp_file.write_all(&buf[..n])?;
-                bytes_written += n;
-            }
-        }
-
-        tmp_file.write_all(args.content.as_bytes())?;
-        bytes_written += args.content.len();
+        tmp_file.write_all(bytes)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
 
-        std::fs::rename(&tmp_path, &target_path).with_context(|| {
+        std::fs::rename(&tmp_path, target_path).with_context(|| {
             format!(
                 "failed to atomically replace '{}' from '{}'",
                 target_path.display(),
@@ -345,20 +349,236 @@ pub fn execute_write_file(args: &WriteFileArgs, cwd: &Path) -> anyhow::Result<St
             )
         })?;
 
-        Ok(bytes_written)
+        Ok(bytes.len())
     })();
 
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
     }
 
-    let total_bytes = result?;
+    result
+}
+
+/// Execute `write_file` atomically via temp file in the target's parent directory + `sync_all()` + rename.
+pub fn execute_write_file(args: &WriteFileArgs, cwd: &Path) -> anyhow::Result<String> {
+    let target_path = resolve_tool_path(&args.path, cwd)?;
+    let mode = WriteMode::parse(args.mode.as_deref())?;
+
+    let total_bytes = if mode == WriteMode::Append && target_path.exists() {
+        let mut payload = std::fs::read(&target_path).with_context(|| {
+            format!(
+                "failed to open existing file '{}' for atomic append",
+                target_path.display()
+            )
+        })?;
+        payload.extend_from_slice(args.content.as_bytes());
+        write_atomic_bytes(&target_path, &payload)?
+    } else {
+        write_atomic_bytes(&target_path, args.content.as_bytes())?
+    };
+
     Ok(format!(
         "Wrote '{}' (mode={}, appended_or_written={} bytes, total_file_bytes={})",
         target_path.display(),
         mode.as_str(),
         args.content.len(),
         total_bytes
+    ))
+}
+
+fn prepare_edit_replacement(
+    args: &EditFileArgs,
+    cwd: &Path,
+) -> anyhow::Result<(PathBuf, String, String, usize)> {
+    if args.old_text.is_empty() {
+        bail!("old_text cannot be empty");
+    }
+    let target_path = resolve_tool_path(&args.path, cwd)?;
+    let raw = std::fs::read(&target_path)
+        .with_context(|| format!("failed to read '{}' for edit_file", target_path.display()))?;
+    if let Some(reason) = detect_binary_summary(&raw[..raw.len().min(BINARY_PROBE_BYTES)]) {
+        bail!("refusing to edit binary file '{}': {reason}", target_path.display());
+    }
+    let old = String::from_utf8(raw)
+        .with_context(|| format!("file '{}' is not valid UTF-8", target_path.display()))?;
+
+    let match_count = old.match_indices(&args.old_text).count();
+    if match_count == 0 {
+        bail!(
+            "old_text was not found in '{}'; use read_file to inspect exact text before editing",
+            target_path.display()
+        );
+    }
+    let replace_all = args.replace_all.unwrap_or(false);
+    if match_count > 1 && !replace_all {
+        bail!(
+            "old_text matched {match_count} times in '{}'; include more surrounding context or set replace_all=true",
+            target_path.display()
+        );
+    }
+
+    let (new, replaced_count) = if replace_all {
+        (old.replace(&args.old_text, &args.new_text), match_count)
+    } else {
+        (old.replacen(&args.old_text, &args.new_text, 1), 1)
+    };
+
+    Ok((target_path, old, new, replaced_count))
+}
+
+/// Generate a concise diff preview for `edit_file` (used for `Review` / `Auto` approval UI).
+pub fn preview_edit_diff(args: &EditFileArgs, cwd: &Path) -> anyhow::Result<WriteDiffPreview> {
+    let (target_path, old, new, _) = prepare_edit_replacement(args, cwd)?;
+    let preview = format_concise_line_diff(&target_path, &old, &new, WriteMode::Overwrite);
+    Ok(WriteDiffPreview {
+        target_path,
+        mode: WriteMode::Overwrite,
+        file_existed: true,
+        preview,
+    })
+}
+
+/// Execute surgical `edit_file` atomically with exact match validation.
+pub fn execute_edit_file(args: &EditFileArgs, cwd: &Path) -> anyhow::Result<String> {
+    let (target_path, old, new, count) = prepare_edit_replacement(args, cwd)?;
+    let total_bytes = write_atomic_bytes(&target_path, new.as_bytes())?;
+    let diff = format_concise_line_diff(&target_path, &old, &new, WriteMode::Overwrite);
+    Ok(format!(
+        "Edited '{}' ({count} replacement(s), total_file_bytes={total_bytes})\n{diff}",
+        target_path.display()
+    ))
+}
+
+/// Execute bounded recursive text/regex search across UTF-8 workspace files.
+pub fn execute_search_files(args: &SearchFilesArgs, cwd: &Path) -> anyhow::Result<String> {
+    let query = args.query.trim();
+    if query.is_empty() {
+        bail!("search query cannot be empty");
+    }
+    let root = resolve_tool_path(args.path.as_deref().unwrap_or("."), cwd)?;
+    if !root.exists() {
+        bail!("search path does not exist: '{}'", root.display());
+    }
+
+    let max_results = args
+        .max_results
+        .unwrap_or(DEFAULT_SEARCH_MAX_RESULTS)
+        .clamp(1, MAX_SEARCH_RESULTS);
+    let use_regex = args.regex.unwrap_or(false);
+    let compiled_re = if use_regex {
+        Some(
+            regex::RegexBuilder::new(query)
+                .case_insensitive(true)
+                .build()
+                .with_context(|| format!("invalid search regex '{query}'"))?,
+        )
+    } else {
+        None
+    };
+    let query_lower = query.to_ascii_lowercase();
+
+    let mut files_scanned = 0usize;
+    let mut matches: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut hit_cap = false;
+    let mut stack: Vec<PathBuf> = vec![root.clone()];
+
+    while let Some(cur) = stack.pop() {
+        if matches.len() >= max_results || files_scanned >= MAX_SEARCH_FILES_SCANNED || hit_cap {
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(&cur) else {
+            continue;
+        };
+        if meta.is_dir() {
+            let Ok(rd) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> = rd
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == ".git" || name == "target" || name == "node_modules" {
+                        return false;
+                    }
+                    !is_hidden_entry(&name, entry)
+                })
+                .map(|e| e.path())
+                .collect();
+            children.sort();
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+            continue;
+        }
+
+        if meta.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        files_scanned += 1;
+        let Ok(bytes) = std::fs::read(&cur) else {
+            continue;
+        };
+        if detect_binary_summary(&bytes[..bytes.len().min(BINARY_PROBE_BYTES)]).is_some() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+
+        let display_rel = cur
+            .strip_prefix(&root)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&cur);
+
+        for (idx, line) in text.lines().enumerate() {
+            let matched = match &compiled_re {
+                Some(re) => re.is_match(line),
+                None => line.to_ascii_lowercase().contains(&query_lower),
+            };
+            if matched {
+                let trimmed = line.trim_end_matches('\r');
+                let preview: String = trimmed.chars().take(200).collect();
+                let entry_line = if trimmed.chars().count() > 200 {
+                    format!("{}:{}: {}...", display_rel.display(), idx + 1, preview)
+                } else {
+                    format!("{}:{}: {}", display_rel.display(), idx + 1, preview)
+                };
+                if total_bytes + entry_line.len() + 1 > MAX_READ_OUTPUT_BYTES {
+                    hit_cap = true;
+                    break;
+                }
+                total_bytes += entry_line.len() + 1;
+                matches.push(entry_line);
+                if matches.len() >= max_results {
+                    break;
+                }
+            }
+        }
+    }
+
+    if matches.is_empty() {
+        return Ok(format!(
+            "No matches for '{}' in '{}' (scanned {} file(s)).",
+            query,
+            root.display(),
+            files_scanned
+        ));
+    }
+
+    let truncated_note = if matches.len() >= max_results || hit_cap || files_scanned >= MAX_SEARCH_FILES_SCANNED {
+        " (truncated at limit)"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "Search '{}' in '{}' -> {} match(es) across {} file(s){truncated_note}:\n{}",
+        query,
+        root.display(),
+        matches.len(),
+        files_scanned,
+        matches.join("\n")
     ))
 }
 
@@ -743,5 +963,102 @@ mod tests {
         .expect("list_dir hidden");
         assert!(with_hidden.contains(".hidden"));
         assert!(with_hidden.contains("12 entries"));
+    }
+
+    #[test]
+    fn edit_file_performs_surgical_replacement_and_rejects_ambiguous_or_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("cfg.txt");
+        std::fs::write(&file, "port=8080\nhost=localhost\nport=8080\n").unwrap();
+
+        let err_missing = execute_edit_file(
+            &EditFileArgs {
+                path: "cfg.txt".into(),
+                old_text: "missing_key".into(),
+                new_text: "x".into(),
+                replace_all: None,
+            },
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert!(err_missing.to_string().contains("was not found"));
+
+        let err_ambig = execute_edit_file(
+            &EditFileArgs {
+                path: "cfg.txt".into(),
+                old_text: "port=8080".into(),
+                new_text: "port=9090".into(),
+                replace_all: Some(false),
+            },
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert!(err_ambig.to_string().contains("matched 2 times"));
+
+        let preview = preview_edit_diff(
+            &EditFileArgs {
+                path: "cfg.txt".into(),
+                old_text: "host=localhost".into(),
+                new_text: "host=127.0.0.1".into(),
+                replace_all: None,
+            },
+            tmp.path(),
+        )
+        .expect("diff preview");
+        assert!(preview.preview.contains("-host=localhost"));
+        assert!(preview.preview.contains("+host=127.0.0.1"));
+
+        let ok = execute_edit_file(
+            &EditFileArgs {
+                path: "cfg.txt".into(),
+                old_text: "port=8080".into(),
+                new_text: "port=9090".into(),
+                replace_all: Some(true),
+            },
+            tmp.path(),
+        )
+        .expect("edit_file replace_all");
+        assert!(ok.contains("2 replacement(s)"));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "port=9090\nhost=localhost\nport=9090\n"
+        );
+    }
+
+    #[test]
+    fn search_files_matches_literal_and_regex_skipping_binaries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/app.rs"),
+            "fn connect_ollama() {}\nlet token_limit = 4096;\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("src/blob.bin"), b"\x7fELF\x00connect_ollama").unwrap();
+
+        let lit = execute_search_files(
+            &SearchFilesArgs {
+                query: "CONNECT_OLLAMA".into(),
+                path: None,
+                regex: Some(false),
+                max_results: Some(10),
+            },
+            tmp.path(),
+        )
+        .expect("literal search");
+        assert!(lit.contains("app.rs:1: fn connect_ollama() {}"));
+        assert!(!lit.contains("blob.bin"));
+
+        let re = execute_search_files(
+            &SearchFilesArgs {
+                query: r"limit\s*=\s*\d+".into(),
+                path: Some("src".into()),
+                regex: Some(true),
+                max_results: Some(10),
+            },
+            tmp.path(),
+        )
+        .expect("regex search");
+        assert!(re.contains("app.rs:2:"));
     }
 }

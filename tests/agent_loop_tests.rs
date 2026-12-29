@@ -375,7 +375,7 @@ async fn multi_turn_five_tools_and_command_logs_e2e() {
         assert_eq!(req.path, "/api/chat");
     }
     let first_body = reqs[0].json_body();
-    assert_eq!(first_body["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(first_body["tools"].as_array().unwrap().len(), 8);
     let sys_msg = first_body["messages"][0]["content"].as_str().unwrap();
     assert!(sys_msg.contains("[Device Context]"));
     assert!(sys_msg.contains("Prefer UTF-8 output."));
@@ -1737,4 +1737,109 @@ async fn defaults_num_predict_unlimited_and_auto_continues_on_done_reason_length
         last_asst.content,
         "Part 1: Target confirmed.\nPart 2: Complete remediation steps finished."
     );
+}
+
+#[tokio::test]
+async fn edit_file_and_search_files_work_e2e_with_safety_gating_and_audit_log() {
+    use ollama_term_agent::storage::models::CommandLogFilter;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src/config.rs"),
+        "pub const TIMEOUT_SECS: u64 = 15;\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git/hooks")).unwrap();
+    std::fs::write(tmp.path().join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
+
+    let db = Database::open_in_memory(tmp.path().join("att")).expect("db");
+
+    let (base_url, _) = spawn_chat_mock(|turn, _| match turn {
+        0 => tool_call_chunk(vec![json!({
+            "id": "s1",
+            "function": { "name": "search_files", "arguments": { "query": "TIMEOUT_SECS" } }
+        })]),
+        1 => tool_call_chunk(vec![json!({
+            "id": "e1",
+            "function": {
+                "name": "edit_file",
+                "arguments": {
+                    "path": "src/config.rs",
+                    "old_text": "TIMEOUT_SECS: u64 = 15",
+                    "new_text": "TIMEOUT_SECS: u64 = 45"
+                }
+            }
+        })]),
+        2 => tool_call_chunk(vec![json!({
+            "id": "e2",
+            "function": {
+                "name": "edit_file",
+                "arguments": {
+                    "path": ".git/hooks/pre-commit",
+                    "old_text": "exit 0",
+                    "new_text": "echo pwn"
+                }
+            }
+        })]),
+        _ => final_text_chunk("", "Updated config timeout; left git hook untouched."),
+    })
+    .await;
+
+    let profile = make_profile(&db, &base_url, SafetyMode::Auto);
+    let thread = db.create_thread(&profile.id, "edit-search", None).unwrap();
+    let runner = AgentRunner::new(db.clone(), OllamaClient::from_profile(&profile).unwrap());
+
+    let mut cfg = AgentTurnConfig::new(
+        profile,
+        thread.id.clone(),
+        "qwen3.5:9b",
+        tmp.path(),
+        "Update TIMEOUT_SECS to 45",
+    );
+    cfg.show = Some(full_capabilities_show());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let handle = tokio::spawn(async move {
+        runner
+            .run_turn(cfg, ev_tx, CancellationToken::new())
+            .await
+    });
+
+    // Only `.git/hooks/pre-commit` should prompt for approval in Auto mode; reject it.
+    let mut saw_escalated_hook = false;
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            AgentUiEvent::ApprovalRequired(req) => {
+                assert_eq!(req.tool_name, "edit_file");
+                assert_eq!(req.risk, ollama_term_agent::safety::RiskTier::Escalate);
+                saw_escalated_hook = true;
+                let _ = req
+                    .responder
+                    .send(ApprovalResponse::Reject("Do not edit git hooks".into()));
+            }
+            AgentUiEvent::TurnComplete { .. } => break,
+            _ => {}
+        }
+    }
+
+    let outcome = handle.await.unwrap().unwrap();
+    assert!(!outcome.cancelled);
+    assert!(saw_escalated_hook);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("src/config.rs")).unwrap(),
+        "pub const TIMEOUT_SECS: u64 = 45;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join(".git/hooks/pre-commit")).unwrap(),
+        "#!/bin/sh\nexit 0\n"
+    );
+
+    let logs = db
+        .query_command_logs(&CommandLogFilter {
+            thread_id: Some(thread.id),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(logs.iter().any(|l| l.command.starts_with("edit_file:")));
 }

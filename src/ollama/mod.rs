@@ -227,10 +227,11 @@ impl OllamaClient {
     }
 
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, OllamaError> {
-        let req = self
-            .apply_auth_and_headers(self.http.get(self.endpoint(path)))
-            .timeout(self.request_timeout);
-        self.execute_json(req).await
+        self.execute_json_with_retry(2, || {
+            self.apply_auth_and_headers(self.http.get(self.endpoint(path)))
+                .timeout(self.request_timeout)
+        })
+        .await
     }
 
     async fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -238,14 +239,48 @@ impl OllamaClient {
         path: &str,
         body: &B,
     ) -> Result<T, OllamaError> {
-        let req = self
-            .apply_auth_and_headers(self.http.post(self.endpoint(path)))
-            .timeout(self.request_timeout)
-            .json(body);
-        self.execute_json(req).await
+        self.post_json_with_retries(path, body, 0).await
     }
 
-    async fn execute_json<T: DeserializeOwned>(
+    async fn post_json_with_retries<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        max_retries: usize,
+    ) -> Result<T, OllamaError> {
+        self.execute_json_with_retry(max_retries, || {
+            self.apply_auth_and_headers(self.http.post(self.endpoint(path)))
+                .timeout(self.request_timeout)
+                .json(body)
+        })
+        .await
+    }
+
+    async fn execute_json_with_retry<F, T>(
+        &self,
+        max_retries: usize,
+        mut make_req: F,
+    ) -> Result<T, OllamaError>
+    where
+        F: FnMut() -> RequestBuilder,
+        T: DeserializeOwned,
+    {
+        let mut attempt = 0usize;
+        loop {
+            let res = self.execute_json_once(make_req()).await;
+            match res {
+                Ok(v) => return Ok(v),
+                Err(err) if attempt < max_retries && is_retryable_tunnel_error(&err) => {
+                    attempt += 1;
+                    let backoff_ms = 200 * (attempt as u64);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn execute_json_once<T: DeserializeOwned>(
         &self,
         req: RequestBuilder,
     ) -> Result<T, OllamaError> {
@@ -291,7 +326,7 @@ impl OllamaClient {
             model: model.to_string(),
             verbose,
         };
-        self.post_json("/api/show", &payload).await
+        self.post_json_with_retries("/api/show", &payload, 2).await
     }
 
     /// `GET /api/ps` — list currently loaded models and VRAM usage.
@@ -331,33 +366,57 @@ impl OllamaClient {
         F: FnMut(&ChatStreamChunk) + Send,
     {
         req.stream = true;
-        let request = self
-            .apply_auth_and_headers(self.http.post(self.endpoint("/api/chat")))
-            .json(&req);
+        const MAX_PRE_STREAM_RETRIES: usize = 2;
+        let mut pre_attempt = 0usize;
+        let resp = loop {
+            let request = self
+                .apply_auth_and_headers(self.http.post(self.endpoint("/api/chat")))
+                .json(&req);
 
-        let resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err(OllamaError::Cancelled);
-            }
-            res = tokio::time::timeout(self.chat_headers_timeout, request.send()) => {
-                match res {
-                    Ok(Ok(resp)) => resp,
-                    Ok(Err(e)) => return Err(self.map_reqwest_err(e)),
-                    Err(_) => {
-                        return Err(OllamaError::Timeout(format!(
-                            "chat request timed out after {}s waiting for headers (remote prompt eval or model load may be slow/CPU-only)",
-                            self.chat_headers_timeout.as_secs()
-                        )));
+            let send_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(OllamaError::Cancelled);
+                }
+                res = tokio::time::timeout(self.chat_headers_timeout, request.send()) => {
+                    match res {
+                        Ok(Ok(resp)) => Ok(resp),
+                        Ok(Err(e)) => Err(self.map_reqwest_err(e)),
+                        Err(_) => {
+                            Err(OllamaError::Timeout(format!(
+                                "chat request timed out after {}s waiting for headers (remote prompt eval or model load may be slow/CPU-only)",
+                                self.chat_headers_timeout.as_secs()
+                            )))
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(self.read_error_status(status, resp).await);
-        }
+            let err = match send_res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        break resp;
+                    }
+                    self.read_error_status(status, resp).await
+                }
+                Err(err) => err,
+            };
+
+            if pre_attempt < MAX_PRE_STREAM_RETRIES && is_retryable_tunnel_error(&err) {
+                pre_attempt += 1;
+                let backoff_ms = 250 * (pre_attempt as u64);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(OllamaError::Cancelled);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                continue;
+            }
+            return Err(err);
+        };
 
         let secrets = self.dynamic_secrets.clone();
         let byte_stream = resp.bytes_stream().map_err(move |e| {
@@ -587,6 +646,14 @@ fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
     0
 }
 
+fn is_retryable_tunnel_error(err: &OllamaError) -> bool {
+    match err {
+        OllamaError::Transport(_) => true,
+        OllamaError::HttpStatus { status, .. } => matches!(*status, 502 | 503 | 504),
+        _ => false,
+    }
+}
+
 fn scrub_with_list(input: &str, secrets: &[String]) -> String {
     if secrets.is_empty() {
         return redaction::scrub(input);
@@ -628,5 +695,23 @@ mod tests {
         let (c3, t3) = s.push("ink>\nAnswer", true);
         assert_eq!(c3, "\nAnswer");
         assert_eq!(t3, "");
+    }
+
+    #[test]
+    fn classifies_retryable_tunnel_errors_correctly() {
+        assert!(is_retryable_tunnel_error(&OllamaError::Transport("reset".into())));
+        assert!(is_retryable_tunnel_error(&OllamaError::HttpStatus {
+            status: 502,
+            body: "Bad Gateway".into()
+        }));
+        assert!(is_retryable_tunnel_error(&OllamaError::HttpStatus {
+            status: 504,
+            body: "Gateway Timeout".into()
+        }));
+        assert!(!is_retryable_tunnel_error(&OllamaError::HttpStatus {
+            status: 401,
+            body: "Unauthorized".into()
+        }));
+        assert!(!is_retryable_tunnel_error(&OllamaError::Timeout("timed out".into())));
     }
 }
